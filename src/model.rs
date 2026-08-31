@@ -58,6 +58,7 @@ pub struct MediaInfo {
     pub duration_seconds: Option<f64>,
     pub video_codec: Option<String>,
     pub video_dimensions: Option<VideoDimensions>,
+    pub video_frame_rate: Option<f64>,
     pub dynamic_range: Option<String>,
     pub video_bitrate: Option<VideoBitrate>,
     pub audio_streams: Vec<AudioStreamInfo>,
@@ -83,6 +84,7 @@ pub struct AudioStreamInfo {
     pub language: Option<String>,
     pub codec: String,
     pub bitrate: Option<u64>,
+    pub bitrate_is_estimated: bool,
     pub channels: Option<u32>,
 }
 
@@ -108,6 +110,8 @@ pub struct AppModel {
     pub media_info_loading: bool,
     pub output_directory: String,
     pub output_container: OutputContainer,
+    pub target_size_enabled: bool,
+    pub target_size_megabytes: f64,
 }
 
 impl AppModel {
@@ -142,6 +146,8 @@ impl AppModel {
             media_info_error: None,
             media_info_loading: false,
             output_container: OutputContainer::Mkv,
+            target_size_enabled: false,
+            target_size_megabytes: 20.0,
         })
     }
 

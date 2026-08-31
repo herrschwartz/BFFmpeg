@@ -47,9 +47,20 @@ const SVT_AV1_TUNES: [VideoTune; 4] = [
     VideoTune::Ssim,
 ];
 
-#[derive(Default)]
 pub struct VideoController {
     settings: Option<VideoSettings>,
+    pub retain_current_frame_rate: bool,
+    pub target_frame_rate: f64,
+}
+
+impl Default for VideoController {
+    fn default() -> Self {
+        Self {
+            settings: None,
+            retain_current_frame_rate: true,
+            target_frame_rate: 23.976,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,29 +169,36 @@ impl VideoController {
     }
 
     pub fn effective_ffmpeg_args(&self, profile: &Profile) -> Vec<String> {
-        let Some(settings) = &self.settings else {
-            return profile.ffmpeg_args.clone();
-        };
-
         let mut arguments = profile.ffmpeg_args.clone();
-        replace_or_append_argument(
-            &mut arguments,
-            settings.quality_argument(),
-            settings.quality.to_string(),
-        );
-        replace_or_append_argument(
-            &mut arguments,
-            "-preset",
-            settings.speed_argument().to_owned(),
-        );
-        match settings.encoder {
-            VideoEncoder::LibsvtAv1 => replace_or_remove_dictionary_value(
+        if let Some(settings) = &self.settings {
+            replace_or_append_argument(
                 &mut arguments,
-                "-svtav1-params",
-                "tune",
-                settings.tune.svt_av1_value(),
-            ),
-            _ => replace_or_remove_argument(&mut arguments, "-tune", settings.tune.ffmpeg_name()),
+                settings.quality_argument(),
+                settings.quality.to_string(),
+            );
+            replace_or_append_argument(
+                &mut arguments,
+                "-preset",
+                settings.speed_argument().to_owned(),
+            );
+            match settings.encoder {
+                VideoEncoder::LibsvtAv1 => replace_or_remove_dictionary_value(
+                    &mut arguments,
+                    "-svtav1-params",
+                    "tune",
+                    settings.tune.svt_av1_value(),
+                ),
+                _ => {
+                    replace_or_remove_argument(&mut arguments, "-tune", settings.tune.ffmpeg_name())
+                }
+            }
+        }
+        strip_frame_rate_arguments(&mut arguments);
+        if !self.retain_current_frame_rate {
+            arguments.push("-r".to_owned());
+            arguments.push(frame_rate_argument(self.target_frame_rate));
+            arguments.push("-fps_mode".to_owned());
+            arguments.push("cfr".to_owned());
         }
         arguments
     }
@@ -459,6 +477,42 @@ fn replace_or_remove_dictionary_value(
     }
 }
 
+fn strip_frame_rate_arguments(arguments: &mut Vec<String>) {
+    let mut index = 0;
+    while index < arguments.len() {
+        if matches!(arguments[index].as_str(), "-r" | "-fps_mode") {
+            arguments.drain(index..(index + 2).min(arguments.len()));
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn frame_rate_argument(frame_rate: f64) -> String {
+    const STANDARD_RATES: [(f64, &str); 3] = [
+        (24_000.0 / 1_001.0, "24000/1001"),
+        (30_000.0 / 1_001.0, "30000/1001"),
+        (60_000.0 / 1_001.0, "60000/1001"),
+    ];
+    let frame_rate = if frame_rate.is_finite() && (1.0..=240.0).contains(&frame_rate) {
+        frame_rate
+    } else {
+        24_000.0 / 1_001.0
+    };
+    if let Some((_, argument)) = STANDARD_RATES
+        .iter()
+        .find(|(standard, _)| (frame_rate - standard).abs() < 0.001)
+    {
+        return (*argument).to_owned();
+    }
+
+    let formatted = format!("{frame_rate:.3}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -539,6 +593,32 @@ mod tests {
         assert_eq!(
             dictionary_value(&arguments, "-svtav1-params", "tune"),
             Some("2")
+        );
+    }
+
+    #[test]
+    fn applies_a_fractional_constant_output_frame_rate() {
+        let profile = Profile {
+            ffmpeg_args: ["-c:v", "libsvtav1", "-r", "24", "-fps_mode", "vfr"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        };
+        let mut controller = VideoController::default();
+        controller.load_profile(&profile);
+        controller.retain_current_frame_rate = false;
+        controller.target_frame_rate = 30_000.0 / 1_001.0;
+
+        let arguments = controller.effective_ffmpeg_args(&profile);
+
+        assert_eq!(argument_value(&arguments, "-r"), Some("30000/1001"));
+        assert_eq!(argument_value(&arguments, "-fps_mode"), Some("cfr"));
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "-r")
+                .count(),
+            1
         );
     }
 }

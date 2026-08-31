@@ -1,4 +1,5 @@
-use crate::model::{OutputContainer, VideoFile};
+use crate::controllers::files::probe_audio_streams;
+use crate::model::{AudioStreamInfo, OutputContainer, VideoFile};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -11,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PREVIEW_DURATION_SECONDS: f64 = 30.0;
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const TARGET_SIZE_HEADROOM: f64 = 0.96;
+const TARGET_SIZE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1_024;
+const MINIMUM_VIDEO_BITRATE: u64 = 50_000;
 
 const STALE_TRACK_STATISTIC_TAGS: &[&str] = &[
     "BPS",
@@ -65,6 +69,7 @@ pub struct EncodingProgress {
     pub duration_seconds: Option<f64>,
     pub file_started_at: Instant,
     pub average_fps: Option<f64>,
+    pub phase: String,
 }
 
 pub struct EncodingController {
@@ -94,6 +99,7 @@ enum EncodingUpdate {
         duration_seconds: Option<f64>,
     },
     AverageFps(f64),
+    Phase(String),
     Completed {
         kind: EncodingKind,
         total_files: usize,
@@ -127,6 +133,7 @@ impl EncodingController {
         output_directory: PathBuf,
         container: OutputContainer,
         ffmpeg_args: Vec<String>,
+        target_size_megabytes: Option<f64>,
     ) -> Result<(), String> {
         if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
             return Err(
@@ -152,6 +159,7 @@ impl EncodingController {
                 preview_duration_seconds: Some(preview_duration),
             }],
             ffmpeg_args,
+            target_size_megabytes,
         )
     }
 
@@ -161,6 +169,7 @@ impl EncodingController {
         output_directory: PathBuf,
         container: OutputContainer,
         ffmpeg_args: Vec<String>,
+        target_size_megabytes: Option<f64>,
     ) -> Result<(), String> {
         if video_files.is_empty() {
             return Err("There are no video files to encode.".to_owned());
@@ -180,7 +189,12 @@ impl EncodingController {
                 preview_duration_seconds: None,
             })
             .collect();
-        self.start(EncodingKind::Batch, jobs, ffmpeg_args)
+        self.start(
+            EncodingKind::Batch,
+            jobs,
+            ffmpeg_args,
+            target_size_megabytes,
+        )
     }
 
     pub fn poll(&mut self) -> Option<String> {
@@ -206,6 +220,7 @@ impl EncodingController {
                         progress.duration_seconds = None;
                         progress.file_started_at = Instant::now();
                         progress.average_fps = None;
+                        progress.phase = "Preparing encode".to_owned();
                     }
                 }
                 Ok(EncodingUpdate::FileProgress {
@@ -224,6 +239,11 @@ impl EncodingController {
                 Ok(EncodingUpdate::AverageFps(average_fps)) => {
                     if let Some(progress) = &mut self.progress {
                         progress.average_fps = Some(average_fps);
+                    }
+                }
+                Ok(EncodingUpdate::Phase(phase)) => {
+                    if let Some(progress) = &mut self.progress {
+                        progress.phase = phase;
                     }
                 }
                 Ok(EncodingUpdate::Completed { kind, total_files }) => {
@@ -254,11 +274,13 @@ impl EncodingController {
         kind: EncodingKind,
         jobs: Vec<EncodeJob>,
         ffmpeg_args: Vec<String>,
+        target_size_megabytes: Option<f64>,
     ) -> Result<(), String> {
         if self.is_running() {
             return Err("An encode is already in progress.".to_owned());
         }
         let ffmpeg_args = apply_output_metadata_policy(ffmpeg_args);
+        let target_size_bytes = target_size_megabytes.map(target_size_bytes).transpose()?;
         let first_job = jobs
             .first()
             .ok_or_else(|| "There are no video files to encode.".to_owned())?;
@@ -275,6 +297,7 @@ impl EncodingController {
             duration_seconds: None,
             file_started_at: Instant::now(),
             average_fps: None,
+            phase: "Preparing encode".to_owned(),
         });
         self.update_receiver = Some(receiver);
 
@@ -291,8 +314,15 @@ impl EncodingController {
                     return;
                 }
 
-                if let Err(error) = encode_job(job, &ffmpeg_args, kind, index, total_files, &sender)
-                {
+                if let Err(error) = encode_job(
+                    job,
+                    &ffmpeg_args,
+                    target_size_bytes,
+                    kind,
+                    index,
+                    total_files,
+                    &sender,
+                ) {
                     let _ = sender.send(EncodingUpdate::Failed(error));
                     return;
                 }
@@ -307,6 +337,7 @@ impl EncodingController {
 fn encode_job(
     job: &EncodeJob,
     ffmpeg_args: &[String],
+    target_size_bytes: Option<u64>,
     kind: EncodingKind,
     file_index: usize,
     total_files: usize,
@@ -350,33 +381,134 @@ fn encode_job(
         return Ok(());
     }
 
+    let target_plan = target_size_bytes
+        .map(|target_bytes| {
+            let duration = progress_probe.duration_seconds.ok_or_else(|| {
+                format!(
+                    "Target-size mode needs a usable duration for {}.",
+                    job.file_name
+                )
+            })?;
+            build_target_size_plan(&job.input_path, ffmpeg_args, target_bytes, duration)
+        })
+        .transpose()?;
+    let mut job_arguments = target_plan
+        .as_ref()
+        .map(|plan| plan.arguments.clone())
+        .unwrap_or_else(|| ffmpeg_args.to_vec());
+    let two_pass = target_plan.as_ref().is_some_and(|plan| plan.two_pass);
+    let pass_logs = two_pass.then(|| PassLogFiles::new(file_index));
+
+    if let (Some(plan), Some(pass_logs)) = (&target_plan, &pass_logs) {
+        let _ = sender.send(EncodingUpdate::Phase(format!(
+            "Target-size analysis pass (video {} kbps, audio budget {} kbps)",
+            plan.video_bitrate / 1_000,
+            plan.audio_bitrate / 1_000
+        )));
+        let mut analysis_arguments = job_arguments.clone();
+        append_pass_arguments(&mut analysis_arguments, 1, pass_logs.prefix());
+        let progress_file = ProgressFile::new(file_index);
+        let mut command = monitored_ffmpeg_command(progress_file.path(), true);
+        append_input_arguments(&mut command, job);
+        command
+            .args(&analysis_arguments)
+            .args(["-an", "-sn", "-dn", "-f", "null"])
+            .arg(null_output_path());
+        run_monitored_command(
+            command,
+            progress_file.path(),
+            job,
+            expected_duration,
+            expected_frames,
+            0.0,
+            0.45,
+            file_index,
+            total_files,
+            sender,
+        )?;
+    }
+
+    if let Some(plan) = &target_plan {
+        let pass_label = if two_pass {
+            "Target-size encode pass (2 of 2)"
+        } else {
+            "Target-size VBR encode"
+        };
+        let _ = sender.send(EncodingUpdate::Phase(format!(
+            "{pass_label} — video {} kbps, audio budget {} kbps",
+            plan.video_bitrate / 1_000,
+            plan.audio_bitrate / 1_000
+        )));
+    } else {
+        let _ = sender.send(EncodingUpdate::Phase("Encoding".to_owned()));
+    }
+    if let Some(pass_logs) = &pass_logs {
+        append_pass_arguments(&mut job_arguments, 2, pass_logs.prefix());
+    }
     let progress_file = ProgressFile::new(file_index);
+    let mut command = monitored_ffmpeg_command(progress_file.path(), false);
+    append_input_arguments(&mut command, job);
+    command.args(&job_arguments).arg(&job.output_path);
+    let (stage_start, stage_span) = if two_pass { (0.45, 0.55) } else { (0.0, 1.0) };
+    run_monitored_command(
+        command,
+        progress_file.path(),
+        job,
+        expected_duration,
+        expected_frames,
+        stage_start,
+        stage_span,
+        file_index,
+        total_files,
+        sender,
+    )?;
+
+    let _ = sender.send(EncodingUpdate::FileProgress {
+        file_progress: 1.0,
+        overall_progress: (file_index + 1) as f32 / total_files as f32,
+        encoded_seconds: expected_duration.unwrap_or_default(),
+        duration_seconds: expected_duration,
+    });
+    let _ = kind;
+    Ok(())
+}
+
+fn monitored_ffmpeg_command(progress_path: &Path, overwrite: bool) -> Command {
     let mut command = ffmpeg_command();
     command
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-n",
-            "-stats_period",
-            "0.25",
-            "-progress",
-        ])
-        .arg(progress_file.path())
-        .args(["-nostats", "-loglevel", "error"]);
+        .args(["-hide_banner", "-nostdin"])
+        .arg(if overwrite { "-y" } else { "-n" })
+        .args(["-stats_period", "0.25", "-progress"])
+        .arg(progress_path)
+        .args(["-nostats", "-loglevel", "error"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn append_input_arguments(command: &mut Command, job: &EncodeJob) {
     if let Some(start_seconds) = job.preview_start_seconds {
         command.args(["-ss", &format_seconds(start_seconds)]);
     }
     if let Some(duration_seconds) = job.preview_duration_seconds {
         command.args(["-t", &format_seconds(duration_seconds)]);
     }
-    command
-        .arg("-i")
-        .arg(&job.input_path)
-        .args(ffmpeg_args)
-        .arg(&job.output_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    command.arg("-i").arg(&job.input_path);
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_monitored_command(
+    mut command: Command,
+    progress_path: &Path,
+    job: &EncodeJob,
+    expected_duration: Option<f64>,
+    expected_frames: Option<u64>,
+    stage_start: f32,
+    stage_span: f32,
+    file_index: usize,
+    total_files: usize,
+    sender: &mpsc::Sender<EncodingUpdate>,
+) -> Result<(), String> {
     let mut child = command.spawn().map_err(|error| {
         format!(
             "Could not start ffmpeg for {}. Ensure FFmpeg is installed and in PATH. ({error})",
@@ -396,7 +528,7 @@ fn encode_job(
 
     let mut progress_offset = 0_u64;
     let mut pending_progress = Vec::new();
-    let mut last_file_progress = 0.0_f32;
+    let mut last_stage_progress = 0.0_f32;
     let mut report_progress = |line: &str| {
         if let Some(average_fps) = parse_progress_fps(line) {
             let _ = sender.send(EncodingUpdate::AverageFps(average_fps));
@@ -406,10 +538,11 @@ fn encode_job(
         else {
             return;
         };
-        if file_progress <= last_file_progress + f32::EPSILON {
+        if file_progress <= last_stage_progress + f32::EPSILON {
             return;
         }
-        last_file_progress = file_progress;
+        last_stage_progress = file_progress;
+        let file_progress = stage_start + file_progress * stage_span;
         let overall_progress = (file_index as f32 + file_progress) / total_files as f32;
         let _ = sender.send(EncodingUpdate::FileProgress {
             file_progress,
@@ -421,7 +554,7 @@ fn encode_job(
 
     let status = loop {
         read_new_progress_records(
-            progress_file.path(),
+            progress_path,
             &mut progress_offset,
             &mut pending_progress,
             &mut report_progress,
@@ -441,7 +574,7 @@ fn encode_job(
         }
     };
     read_new_progress_records(
-        progress_file.path(),
+        progress_path,
         &mut progress_offset,
         &mut pending_progress,
         &mut report_progress,
@@ -462,14 +595,246 @@ fn encode_job(
         });
     }
 
+    let completed_progress = stage_start + stage_span;
     let _ = sender.send(EncodingUpdate::FileProgress {
-        file_progress: 1.0,
-        overall_progress: (file_index + 1) as f32 / total_files as f32,
+        file_progress: completed_progress,
+        overall_progress: (file_index as f32 + completed_progress) / total_files as f32,
         encoded_seconds: expected_duration.unwrap_or_default(),
         duration_seconds: expected_duration,
     });
-    let _ = kind;
     Ok(())
+}
+
+struct TargetSizePlan {
+    arguments: Vec<String>,
+    video_bitrate: u64,
+    audio_bitrate: u64,
+    two_pass: bool,
+}
+
+fn target_size_bytes(megabytes: f64) -> Result<u64, String> {
+    if !megabytes.is_finite() || megabytes < 0.5 {
+        return Err("Target size must be at least 0.5 MB.".to_owned());
+    }
+    let bytes = megabytes * 1_000_000.0;
+    if bytes > u64::MAX as f64 {
+        return Err("Target size is too large.".to_owned());
+    }
+    Ok(bytes.round() as u64)
+}
+
+fn build_target_size_plan(
+    input_path: &Path,
+    ffmpeg_args: &[String],
+    target_bytes: u64,
+    duration_seconds: f64,
+) -> Result<TargetSizePlan, String> {
+    if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+        return Err("Target-size mode needs a usable source duration.".to_owned());
+    }
+
+    let audio_streams = probe_audio_streams(input_path).unwrap_or_default();
+    let audio_bitrate = estimated_output_audio_bitrate(&audio_streams, ffmpeg_args);
+    let video_bitrate =
+        calculate_target_video_bitrate(target_bytes, duration_seconds, audio_bitrate)?;
+    let encoder = last_argument_value(ffmpeg_args, "-c:v").unwrap_or_default();
+    let two_pass = matches!(encoder, "libx264" | "libx265" | "libsvtav1" | "libaom-av1");
+    let mut arguments = ffmpeg_args.to_vec();
+    strip_video_rate_control_arguments(&mut arguments);
+    arguments.push("-b:v".to_owned());
+    arguments.push(video_bitrate.to_string());
+
+    if matches!(encoder, "hevc_nvenc" | "h264_nvenc" | "av1_nvenc") {
+        strip_argument(&mut arguments, "-rc");
+        arguments.extend(["-rc".to_owned(), "vbr".to_owned()]);
+        arguments.extend([
+            "-maxrate".to_owned(),
+            video_bitrate.saturating_mul(3).div_ceil(2).to_string(),
+            "-bufsize".to_owned(),
+            video_bitrate.saturating_mul(3).to_string(),
+        ]);
+    }
+
+    Ok(TargetSizePlan {
+        arguments,
+        video_bitrate,
+        audio_bitrate,
+        two_pass,
+    })
+}
+
+fn calculate_target_video_bitrate(
+    target_bytes: u64,
+    duration_seconds: f64,
+    audio_bitrate: u64,
+) -> Result<u64, String> {
+    let usable_bytes =
+        (target_bytes as f64 * TARGET_SIZE_HEADROOM) - TARGET_SIZE_FIXED_OVERHEAD_BYTES as f64;
+    let total_bitrate = if usable_bytes > 0.0 {
+        ((usable_bytes * 8.0) / duration_seconds).floor() as u64
+    } else {
+        0
+    };
+    if total_bitrate <= audio_bitrate.saturating_add(MINIMUM_VIDEO_BITRATE) {
+        let minimum_bytes = (((audio_bitrate + MINIMUM_VIDEO_BITRATE) as f64 * duration_seconds)
+            / 8.0
+            + TARGET_SIZE_FIXED_OVERHEAD_BYTES as f64)
+            / TARGET_SIZE_HEADROOM;
+        return Err(format!(
+            "The target is too small for this file's duration and audio. Use at least {:.2} MB or lower/exclude audio tracks.",
+            minimum_bytes / 1_000_000.0
+        ));
+    }
+
+    Ok(total_bitrate - audio_bitrate)
+}
+
+fn estimated_output_audio_bitrate(input_streams: &[AudioStreamInfo], arguments: &[String]) -> u64 {
+    if arguments.iter().any(|argument| argument == "-an") {
+        return 0;
+    }
+    selected_audio_streams(input_streams, arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(output_index, stream)| {
+            let scoped_codec = format!("-c:a:{output_index}");
+            let codec = last_argument_value(arguments, &scoped_codec)
+                .or_else(|| last_argument_value(arguments, "-c:a"))
+                .unwrap_or("copy");
+            let scoped_bitrate = format!("-b:a:{output_index}");
+            last_argument_value(arguments, &scoped_bitrate)
+                .or_else(|| last_argument_value(arguments, "-b:a"))
+                .and_then(parse_ffmpeg_bitrate)
+                .unwrap_or_else(|| default_audio_bitrate(codec, stream))
+        })
+        .sum()
+}
+
+fn selected_audio_streams<'a>(
+    input_streams: &'a [AudioStreamInfo],
+    arguments: &[String],
+) -> Vec<&'a AudioStreamInfo> {
+    let maps = argument_values(arguments, "-map");
+    let removes_all_audio = maps
+        .iter()
+        .any(|map| matches!(map.trim_end_matches('?'), "-0:a" | "-0:a:0" | "-0:a:m"));
+    let explicit_audio_indexes = maps
+        .iter()
+        .filter(|map| !map.starts_with('-'))
+        .filter_map(|map| {
+            map.trim_end_matches('?')
+                .strip_prefix("0:a:")?
+                .parse::<usize>()
+                .ok()
+        })
+        .collect::<Vec<_>>();
+
+    if removes_all_audio || !explicit_audio_indexes.is_empty() {
+        return explicit_audio_indexes
+            .into_iter()
+            .filter_map(|index| input_streams.get(index))
+            .collect();
+    }
+    if maps.is_empty() {
+        return input_streams.first().into_iter().collect();
+    }
+    if maps
+        .iter()
+        .any(|map| matches!(map.trim_end_matches('?'), "0" | "0:a" | "0:a:m" | "0:a:0"))
+    {
+        return input_streams.iter().collect();
+    }
+    Vec::new()
+}
+
+fn default_audio_bitrate(codec: &str, stream: &AudioStreamInfo) -> u64 {
+    match codec {
+        "copy" => stream.bitrate.unwrap_or(256_000),
+        "libopus" | "opus" => 96_000,
+        "aac" => 128_000,
+        "ac3" => 448_000,
+        "eac3" => 640_000,
+        "flac" => stream.channels.unwrap_or(2) as u64 * 400_000,
+        codec if codec.starts_with("pcm_") => stream.channels.unwrap_or(2) as u64 * 768_000,
+        _ => stream.bitrate.unwrap_or(256_000),
+    }
+}
+
+fn parse_ffmpeg_bitrate(value: &str) -> Option<u64> {
+    let (number, multiplier) = match value.chars().last()? {
+        'k' | 'K' => (&value[..value.len() - 1], 1_000.0),
+        'm' | 'M' => (&value[..value.len() - 1], 1_000_000.0),
+        _ => (value, 1.0),
+    };
+    let bitrate = number.parse::<f64>().ok()? * multiplier;
+    (bitrate.is_finite() && bitrate > 0.0).then_some(bitrate.round() as u64)
+}
+
+fn argument_values<'a>(arguments: &'a [String], option: &str) -> Vec<&'a str> {
+    arguments
+        .windows(2)
+        .filter(|pair| pair[0] == option)
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
+
+fn last_argument_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
+    arguments
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0] == option)
+        .map(|pair| pair[1].as_str())
+}
+
+fn strip_video_rate_control_arguments(arguments: &mut Vec<String>) {
+    for option in [
+        "-crf",
+        "-cq",
+        "-qp",
+        "-q:v",
+        "-qscale:v",
+        "-b:v",
+        "-minrate",
+        "-maxrate",
+        "-bufsize",
+        "-pass",
+        "-passlogfile",
+    ] {
+        strip_argument(arguments, option);
+    }
+}
+
+fn strip_argument(arguments: &mut Vec<String>, option: &str) {
+    let mut index = 0;
+    while index < arguments.len() {
+        let matches = arguments[index] == option
+            || arguments[index]
+                .strip_prefix(option)
+                .is_some_and(|suffix| suffix.starts_with(':'));
+        if matches {
+            arguments.drain(index..(index + 2).min(arguments.len()));
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn append_pass_arguments(arguments: &mut Vec<String>, pass: u8, passlog_prefix: &Path) {
+    strip_argument(arguments, "-pass");
+    strip_argument(arguments, "-passlogfile");
+    arguments.extend(["-pass".to_owned(), pass.to_string()]);
+    arguments.push("-passlogfile".to_owned());
+    arguments.push(passlog_prefix.display().to_string());
+}
+
+#[cfg(target_os = "windows")]
+fn null_output_path() -> &'static str {
+    "NUL"
+}
+
+#[cfg(not(target_os = "windows"))]
+fn null_output_path() -> &'static str {
+    "/dev/null"
 }
 
 #[derive(Default)]
@@ -780,6 +1145,49 @@ impl Drop for ProgressFile {
     }
 }
 
+struct PassLogFiles {
+    prefix: PathBuf,
+}
+
+impl PassLogFiles {
+    fn new(file_index: usize) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            prefix: std::env::temp_dir().join(format!(
+                "bffmpeg-pass-{}-{file_index}-{nonce}",
+                std::process::id()
+            )),
+        }
+    }
+
+    fn prefix(&self) -> &Path {
+        &self.prefix
+    }
+}
+
+impl Drop for PassLogFiles {
+    fn drop(&mut self) {
+        let Some(parent) = self.prefix.parent() else {
+            return;
+        };
+        let Some(prefix_name) = self.prefix.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if file_name.to_string_lossy().starts_with(prefix_name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn read_new_progress_records(
     path: &Path,
     offset: &mut u64,
@@ -843,10 +1251,14 @@ fn parse_timecode(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProgressFile, apply_output_metadata_policy, batch_output_path, command_without_window,
-        parse_duration_probe, parse_progress_fps, parse_progress_frame, parse_progress_probe,
-        parse_progress_seconds, preview_output_path, progress_position, read_new_progress_records,
+        EncodeJob, EncodingKind, ProgressFile, apply_output_metadata_policy, batch_output_path,
+        calculate_target_video_bitrate, command_without_window, encode_job,
+        estimated_output_audio_bitrate, last_argument_value, parse_duration_probe,
+        parse_progress_fps, parse_progress_frame, parse_progress_probe, parse_progress_seconds,
+        preview_output_path, progress_position, read_new_progress_records,
+        strip_video_rate_control_arguments,
     };
+    use crate::model::AudioStreamInfo;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::Path;
@@ -950,6 +1362,93 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the locally installed FFmpeg with SVT-AV1"]
+    fn encodes_a_target_sized_svt_av1_webm() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let fixture_directory = std::env::temp_dir().join(format!(
+            "bffmpeg-target-size-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&fixture_directory).expect("fixture directory");
+        let input_path = fixture_directory.join("input.mkv");
+        let output_path = fixture_directory.join("output.webm");
+        let fixture_status = command_without_window("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=5:size=320x180:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:duration=5",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&input_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("generate fixture");
+        assert!(fixture_status.success());
+
+        let arguments = apply_output_metadata_policy(
+            [
+                "-map",
+                "0",
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "13",
+                "-crf",
+                "32",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "64k",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let job = EncodeJob {
+            input_path,
+            file_name: "input.mkv".to_owned(),
+            output_path: output_path.clone(),
+            preview_start_seconds: None,
+            preview_duration_seconds: None,
+        };
+        let (sender, _receiver) = std::sync::mpsc::channel();
+
+        encode_job(
+            &job,
+            &arguments,
+            Some(500_000),
+            EncodingKind::Batch,
+            0,
+            1,
+            &sender,
+        )
+        .expect("target-size encode");
+
+        let output_size = fs::metadata(&output_path).expect("output metadata").len();
+        assert!(output_size > 0);
+        assert!(output_size <= 500_000);
+        let _ = fs::remove_dir_all(fixture_directory);
+    }
+
+    #[test]
     fn reads_duration_from_stream_tags_when_container_duration_is_missing() {
         let probe = br#"{
             "format": {},
@@ -997,6 +1496,71 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["-metadata:s", "BPS="])
         );
+    }
+
+    #[test]
+    fn calculates_video_budget_with_size_headroom_and_audio() {
+        let video_bitrate = calculate_target_video_bitrate(20_000_000, 60.0, 128_000)
+            .expect("20 MB should leave a video budget");
+
+        assert_eq!(video_bitrate, 2_423_261);
+        assert!(calculate_target_video_bitrate(4_000_000, 600.0, 128_000).is_err());
+    }
+
+    #[test]
+    fn budgets_only_the_selected_reencoded_audio_tracks() {
+        let streams = vec![
+            AudioStreamInfo {
+                index: 1,
+                language: Some("eng".to_owned()),
+                codec: "aac".to_owned(),
+                bitrate: Some(192_000),
+                bitrate_is_estimated: false,
+                channels: Some(2),
+            },
+            AudioStreamInfo {
+                index: 2,
+                language: Some("jpn".to_owned()),
+                codec: "aac".to_owned(),
+                bitrate: Some(192_000),
+                bitrate_is_estimated: false,
+                channels: Some(2),
+            },
+        ];
+        let arguments = [
+            "-map", "0", "-map", "-0:a", "-map", "0:a:1?", "-c:a:0", "libopus", "-b:a:0", "96k",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+        assert_eq!(estimated_output_audio_bitrate(&streams, &arguments), 96_000);
+    }
+
+    #[test]
+    fn target_size_rate_control_replaces_quality_arguments() {
+        let mut arguments = [
+            "-c:v",
+            "libsvtav1",
+            "-crf",
+            "32",
+            "-b:v",
+            "1000k",
+            "-maxrate",
+            "1500k",
+            "-bufsize",
+            "3000k",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+        strip_video_rate_control_arguments(&mut arguments);
+
+        assert_eq!(last_argument_value(&arguments, "-c:v"), Some("libsvtav1"));
+        for option in ["-crf", "-b:v", "-maxrate", "-bufsize"] {
+            assert!(last_argument_value(&arguments, option).is_none());
+        }
     }
 
     #[test]

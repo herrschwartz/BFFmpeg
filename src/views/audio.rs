@@ -124,7 +124,14 @@ fn show_scan_result(ui: &mut egui::Ui, controller: &mut AudioController, result:
 fn format_track(stream: &AudioStreamInfo) -> String {
     let bitrate = stream
         .bitrate
-        .map(format_bitrate)
+        .map(|bitrate| {
+            let label = format_bitrate(bitrate);
+            if stream.bitrate_is_estimated {
+                format!("{label} estimated")
+            } else {
+                label
+            }
+        })
         .unwrap_or_else(|| "bitrate unavailable".to_owned());
     let channels = stream
         .channels

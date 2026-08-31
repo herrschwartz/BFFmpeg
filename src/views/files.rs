@@ -51,6 +51,36 @@ pub fn show(
             }
         });
 
+    ui.add_space(10.0);
+    ui.group(|ui| {
+        ui.checkbox(
+            &mut model.target_size_enabled,
+            "Target a maximum file size",
+        );
+        if model.target_size_enabled {
+            ui.horizontal(|ui| {
+                ui.label("Target size per video:");
+                ui.add(
+                    egui::DragValue::new(&mut model.target_size_megabytes)
+                        .range(0.5..=100_000.0)
+                        .speed(0.5)
+                        .max_decimals(2)
+                        .suffix(" MB"),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "BFFmpeg calculates a separate video bitrate for each selected file and leaves headroom for audio and container overhead. 1 MB = 1,000,000 bytes.",
+                )
+                .weak(),
+            );
+        } else {
+            ui.label(
+                RichText::new("The preset's quality-based rate control is used.").weak(),
+            );
+        }
+    });
+
     ui.add_space(16.0);
     ui.horizontal(|ui| {
         ui.heading("Video files");
@@ -159,6 +189,12 @@ fn show_selected_file_details(ui: &mut egui::Ui, model: &AppModel) -> Option<Pre
             "Resolution",
             info.video_dimensions.map(format_video_dimensions),
         );
+        info_row(
+            ui,
+            "Frame rate",
+            info.video_frame_rate
+                .map(|frame_rate| format!("{frame_rate:.3} FPS")),
+        );
         info_row(ui, "Video codec", info.video_codec.clone());
         info_row(ui, "Dynamic range", info.dynamic_range.clone());
         info_row(
@@ -175,7 +211,14 @@ fn show_selected_file_details(ui: &mut egui::Ui, model: &AppModel) -> Option<Pre
             for stream in &info.audio_streams {
                 let bitrate = stream
                     .bitrate
-                    .map(format_bitrate)
+                    .map(|bitrate| {
+                        let label = format_bitrate(bitrate);
+                        if stream.bitrate_is_estimated {
+                            format!("{label} estimated")
+                        } else {
+                            label
+                        }
+                    })
                     .unwrap_or_else(|| "bitrate unavailable".to_owned());
                 let channels = stream
                     .channels

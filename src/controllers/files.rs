@@ -88,7 +88,7 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration,bit_rate:stream=index,codec_type,codec_name,bit_rate,channels,width,height,sample_aspect_ratio,color_transfer,color_primaries:stream_tags",
+            "format=duration,bit_rate,size:stream=index,codec_type,codec_name,bit_rate,channels,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,color_transfer,color_primaries:stream_tags",
             "-of",
             "json",
         ])
@@ -114,23 +114,46 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
         .streams
         .iter()
         .find(|stream| stream.codec_type.as_deref() == Some("video"));
-    let audio_streams = result
+    let mut audio_streams = result
         .streams
         .iter()
         .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
-        .map(|stream| AudioStreamInfo {
-            index: stream.index.unwrap_or_default(),
-            language: stream_tag_value(&stream.tags, &["language"])
-                .map(str::to_owned)
-                .filter(|language| !language.is_empty()),
-            codec: stream
-                .codec_name
-                .clone()
-                .unwrap_or_else(|| "Unknown codec".to_owned()),
-            bitrate: stream_audio_bitrate(stream),
-            channels: stream.channels,
+        .map(|stream| {
+            let bitrate = stream_audio_bitrate(stream);
+            AudioStreamInfo {
+                index: stream.index.unwrap_or_default(),
+                language: stream_tag_value(&stream.tags, &["language"])
+                    .map(str::to_owned)
+                    .filter(|language| !language.is_empty()),
+                codec: stream
+                    .codec_name
+                    .clone()
+                    .unwrap_or_else(|| "Unknown codec".to_owned()),
+                bitrate: bitrate.map(|(bits_per_second, _)| bits_per_second),
+                bitrate_is_estimated: bitrate.is_some_and(|(_, estimated)| estimated),
+                channels: stream.channels,
+            }
         })
         .collect::<Vec<_>>();
+    if audio_streams.iter().any(|stream| stream.bitrate.is_none())
+        && let Ok(packet_bitrates) = probe_audio_packet_bitrates(
+            path,
+            result
+                .format
+                .duration
+                .as_deref()
+                .and_then(|value| value.parse::<f64>().ok()),
+        )
+    {
+        for stream in &mut audio_streams {
+            if stream.bitrate.is_none()
+                && let Some(bitrate) = packet_bitrates.get(&stream.index)
+            {
+                stream.bitrate = Some(*bitrate);
+                stream.bitrate_is_estimated = true;
+            }
+        }
+    }
     let subtitle_streams = result
         .streams
         .iter()
@@ -158,10 +181,11 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
             .and_then(|value| value.parse().ok()),
         video_codec: video_stream.and_then(|stream| stream.codec_name.clone()),
         video_dimensions: video_stream.and_then(video_dimensions),
+        video_frame_rate: video_stream.and_then(video_frame_rate),
         dynamic_range: video_stream.map(dynamic_range),
         video_bitrate: resolve_video_bitrate(
             video_stream.and_then(stream_video_bitrate),
-            result.format.bit_rate.as_deref(),
+            format_total_bitrate(&result.format),
             &audio_streams,
             video_stream.is_some_and(uses_stream_bitrate_metadata),
         ),
@@ -184,6 +208,76 @@ pub(crate) fn probe_video_dimensions(path: &Path) -> Result<VideoDimensions, Str
     })
 }
 
+fn probe_audio_packet_bitrates(
+    path: &Path,
+    duration_seconds: Option<f64>,
+) -> Result<BTreeMap<usize, u64>, String> {
+    const SAMPLE_SECONDS: f64 = 60.0;
+    let sample_start = duration_seconds
+        .filter(|duration| duration.is_finite() && *duration > SAMPLE_SECONDS)
+        .map(|duration| ((duration - SAMPLE_SECONDS) / 2.0).max(0.0))
+        .unwrap_or(0.0);
+    let interval = format!("{sample_start:.3}%+{SAMPLE_SECONDS:.0}");
+    let output = ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-read_intervals",
+            &interval,
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "packet=stream_index,size,duration_time",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("Could not sample audio packets: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+
+    let packets: PacketProbe = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not parse sampled audio packets: {error}"))?;
+    Ok(audio_packet_bitrates(packets.packets))
+}
+
+fn audio_packet_bitrates(packets: Vec<ProbePacket>) -> BTreeMap<usize, u64> {
+    let mut totals = BTreeMap::<usize, (u64, f64)>::new();
+    for packet in packets {
+        let Some(stream_index) = packet.stream_index else {
+            continue;
+        };
+        let Some(size) = packet
+            .size
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(duration) = packet
+            .duration_time
+            .as_deref()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+        else {
+            continue;
+        };
+        let total = totals.entry(stream_index).or_default();
+        total.0 = total.0.saturating_add(size);
+        total.1 += duration;
+    }
+
+    totals
+        .into_iter()
+        .filter_map(|(index, (bytes, duration))| {
+            (bytes > 0 && duration > 0.0)
+                .then_some((index, ((bytes as f64 * 8.0) / duration).round() as u64))
+        })
+        .collect()
+}
+
 fn ffprobe_command() -> Command {
     let mut command = Command::new("ffprobe");
 
@@ -200,11 +294,10 @@ fn ffprobe_command() -> Command {
 
 fn resolve_video_bitrate(
     stream_bitrate: Option<VideoBitrate>,
-    total_bitrate: Option<&str>,
+    total_bitrate: Option<u64>,
     audio_streams: &[AudioStreamInfo],
     stream_uses_metadata: bool,
 ) -> Option<VideoBitrate> {
-    let total_bitrate = total_bitrate.and_then(parse_bitrate);
     let audio_bitrate = audio_streams
         .iter()
         .filter_map(|stream| stream.bitrate)
@@ -229,6 +322,19 @@ fn resolve_video_bitrate(
         (Some(stream_bitrate), _) => Some(stream_bitrate),
         (None, container_estimate) => container_estimate,
     }
+}
+
+fn format_total_bitrate(format: &ProbeFormat) -> Option<u64> {
+    format
+        .bit_rate
+        .as_deref()
+        .and_then(parse_bitrate)
+        .or_else(|| {
+            let bytes = format.size.as_deref()?.parse::<u64>().ok()?;
+            let duration = format.duration.as_deref()?.parse::<f64>().ok()?;
+            (bytes > 0 && duration.is_finite() && duration > 0.0)
+                .then_some(((bytes as f64 * 8.0) / duration).round() as u64)
+        })
 }
 
 fn uses_stream_bitrate_metadata(stream: &ProbeStream) -> bool {
@@ -274,17 +380,21 @@ fn stream_video_bitrate(stream: &ProbeStream) -> Option<VideoBitrate> {
     })
 }
 
-fn stream_audio_bitrate(stream: &ProbeStream) -> Option<u64> {
+fn stream_audio_bitrate(stream: &ProbeStream) -> Option<(u64, bool)> {
     if let Some(bits_per_second) = stream.bit_rate.as_deref().and_then(parse_bitrate) {
-        return Some(bits_per_second);
+        return Some((bits_per_second, false));
     }
 
     if let Some(bits_per_second) =
         stream_tag_value(&stream.tags, &["BPS", "BPS-eng"]).and_then(parse_bitrate)
     {
-        return Some(bits_per_second);
+        return Some((bits_per_second, false));
     }
 
+    stream_audio_bitrate_from_bytes(stream).map(|bits_per_second| (bits_per_second, true))
+}
+
+fn stream_audio_bitrate_from_bytes(stream: &ProbeStream) -> Option<u64> {
     let bytes = stream_tag_value(&stream.tags, &["NUMBER_OF_BYTES", "NUMBER_OF_BYTES-eng"])
         .and_then(|value| value.parse::<u64>().ok())?;
     let duration_seconds = stream_tag_value(&stream.tags, &["DURATION", "DURATION-eng"])
@@ -309,6 +419,25 @@ fn video_dimensions(stream: &ProbeStream) -> Option<VideoDimensions> {
         height,
         display_aspect_ratio: width as f64 / height as f64 * sample_aspect_ratio(stream),
     })
+}
+
+fn video_frame_rate(stream: &ProbeStream) -> Option<f64> {
+    stream
+        .avg_frame_rate
+        .as_deref()
+        .and_then(parse_frame_rate)
+        .or_else(|| stream.r_frame_rate.as_deref().and_then(parse_frame_rate))
+}
+
+fn parse_frame_rate(value: &str) -> Option<f64> {
+    let rate = if let Some((numerator, denominator)) = value.split_once('/') {
+        let numerator = numerator.parse::<f64>().ok()?;
+        let denominator = denominator.parse::<f64>().ok()?;
+        (denominator != 0.0).then_some(numerator / denominator)?
+    } else {
+        value.parse::<f64>().ok()?
+    };
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 fn sample_aspect_ratio(stream: &ProbeStream) -> f64 {
@@ -372,6 +501,7 @@ struct ProbeResult {
 struct ProbeFormat {
     duration: Option<String>,
     bit_rate: Option<String>,
+    size: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -384,15 +514,33 @@ struct ProbeStream {
     width: Option<u32>,
     height: Option<u32>,
     sample_aspect_ratio: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
     color_transfer: Option<String>,
     color_primaries: Option<String>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct PacketProbe {
+    #[serde(default)]
+    packets: Vec<ProbePacket>,
+}
+
+#[derive(Deserialize)]
+struct ProbePacket {
+    stream_index: Option<usize>,
+    size: Option<String>,
+    duration_time: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ProbeStream, resolve_video_bitrate, stream_audio_bitrate, stream_video_bitrate};
+    use super::{
+        ProbeFormat, ProbePacket, ProbeStream, audio_packet_bitrates, format_total_bitrate,
+        parse_frame_rate, resolve_video_bitrate, stream_audio_bitrate, stream_video_bitrate,
+    };
     use crate::model::{AudioStreamInfo, VideoBitrate};
     use std::collections::BTreeMap;
 
@@ -404,6 +552,7 @@ mod tests {
                 language: Some("eng".to_owned()),
                 codec: "aac".to_owned(),
                 bitrate: Some(192_000),
+                bitrate_is_estimated: false,
                 channels: Some(2),
             },
             AudioStreamInfo {
@@ -411,11 +560,12 @@ mod tests {
                 language: Some("eng".to_owned()),
                 codec: "ac3".to_owned(),
                 bitrate: Some(384_000),
+                bitrate_is_estimated: false,
                 channels: Some(6),
             },
         ];
 
-        let bitrate = resolve_video_bitrate(None, Some("5000000"), &audio_streams, false)
+        let bitrate = resolve_video_bitrate(None, Some(5_000_000), &audio_streams, false)
             .expect("total bitrate should produce an estimate");
 
         assert_eq!(bitrate.bits_per_second, 4_424_000);
@@ -429,7 +579,7 @@ mod tests {
                 bits_per_second: 4_500_000,
                 is_estimated: false,
             }),
-            Some("5000000"),
+            Some(5_000_000),
             &[],
             false,
         )
@@ -446,12 +596,13 @@ mod tests {
                 bits_per_second: 7_960_000,
                 is_estimated: false,
             }),
-            Some("2372000"),
+            Some(2_372_000),
             &[AudioStreamInfo {
                 index: 1,
                 language: Some("jpn".to_owned()),
                 codec: "aac".to_owned(),
                 bitrate: Some(224_000),
+                bitrate_is_estimated: false,
                 channels: Some(2),
             }],
             true,
@@ -473,6 +624,8 @@ mod tests {
             width: None,
             height: None,
             sample_aspect_ratio: None,
+            avg_frame_rate: None,
+            r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
             tags: BTreeMap::from([("BPS-eng".to_owned(), "10509649".to_owned())]),
@@ -495,6 +648,8 @@ mod tests {
             width: None,
             height: None,
             sample_aspect_ratio: None,
+            avg_frame_rate: None,
+            r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
             tags: BTreeMap::from([
@@ -520,6 +675,8 @@ mod tests {
             width: None,
             height: None,
             sample_aspect_ratio: None,
+            avg_frame_rate: None,
+            r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
             tags: BTreeMap::from([
@@ -529,6 +686,41 @@ mod tests {
             ]),
         };
 
-        assert_eq!(stream_audio_bitrate(&stream), Some(1_950_789));
+        assert_eq!(stream_audio_bitrate(&stream), Some((1_950_789, false)));
+    }
+
+    #[test]
+    fn estimates_webm_audio_bitrate_from_sampled_packets() {
+        let bitrates = audio_packet_bitrates(vec![
+            ProbePacket {
+                stream_index: Some(1),
+                size: Some("300".to_owned()),
+                duration_time: Some("0.020".to_owned()),
+            },
+            ProbePacket {
+                stream_index: Some(1),
+                size: Some("340".to_owned()),
+                duration_time: Some("0.020".to_owned()),
+            },
+        ]);
+
+        assert_eq!(bitrates.get(&1), Some(&128_000));
+    }
+
+    #[test]
+    fn estimates_container_bitrate_from_size_when_webm_omits_it() {
+        let format = ProbeFormat {
+            duration: Some("10.0".to_owned()),
+            bit_rate: None,
+            size: Some("2500000".to_owned()),
+        };
+
+        assert_eq!(format_total_bitrate(&format), Some(2_000_000));
+    }
+
+    #[test]
+    fn detects_fractional_video_frame_rate() {
+        let frame_rate = parse_frame_rate("24000/1001").expect("frame rate");
+        assert!((frame_rate - 23.976).abs() < 0.001);
     }
 }

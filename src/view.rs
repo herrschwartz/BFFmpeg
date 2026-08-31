@@ -97,6 +97,11 @@ impl EncoderApp {
     fn start_preview_encode(&mut self, request: crate::views::files::PreviewEncodeRequest) {
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
+            let target_size_megabytes = self.controller.model.as_ref().and_then(|model| {
+                model
+                    .target_size_enabled
+                    .then_some(model.target_size_megabytes)
+            });
             self.controller.encoding.start_preview(
                 request.input_path,
                 request.file_name,
@@ -104,6 +109,7 @@ impl EncoderApp {
                 output_directory,
                 container,
                 arguments,
+                target_size_megabytes,
             )
         });
         self.controller.status_message = match result {
@@ -115,17 +121,21 @@ impl EncoderApp {
     fn start_batch_encode(&mut self) {
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
-            let video_files = self
+            let model = self
                 .controller
                 .model
                 .as_ref()
-                .ok_or_else(|| "No folder is open.".to_owned())?
-                .selected_batch_files();
+                .ok_or_else(|| "No folder is open.".to_owned())?;
+            let video_files = model.selected_batch_files();
+            let target_size_megabytes = model
+                .target_size_enabled
+                .then_some(model.target_size_megabytes);
             self.controller.encoding.start_batch(
                 video_files,
                 output_directory,
                 container,
                 arguments,
+                target_size_megabytes,
             )
         });
         self.controller.status_message = match result {
@@ -165,6 +175,7 @@ impl EncoderApp {
                             progress.total_files,
                             progress.current_file_name
                         ));
+                        ui.label(RichText::new(&progress.phase).strong());
                         ui.add_space(8.0);
                         ui.label("Current file");
                         ui.add(
@@ -421,6 +432,11 @@ impl eframe::App for EncoderApp {
             .model
             .as_ref()
             .is_some_and(|model| model.selected_batch_file_count() > 0);
+        let target_size_megabytes = self.controller.model.as_ref().and_then(|model| {
+            model
+                .target_size_enabled
+                .then_some(model.target_size_megabytes)
+        });
 
         let mut open_save_preset_dialog = false;
         let mut open_delete_preset_dialog = false;
@@ -495,6 +511,7 @@ impl eframe::App for EncoderApp {
                     &self.controller.audio,
                     &self.controller.subtitles,
                     &mut self.advanced_parameters,
+                    target_size_megabytes,
                     can_start_batch,
                     encoding_is_running,
                 );
@@ -534,7 +551,7 @@ impl eframe::App for EncoderApp {
                                     preview_encode_request = actions.preview_encode_request;
                                     batch_selection_changed = actions.batch_selection_changed;
                                 }
-                                SettingsTab::Video => views::video::show(ui, video),
+                                SettingsTab::Video => views::video::show(ui, model, video),
                                 SettingsTab::Scale => views::scale::show(ui, model, scale),
                                 SettingsTab::Audio => views::audio::show(ui, model, audio),
                                 SettingsTab::Subtitles => {
@@ -579,6 +596,7 @@ fn profile_details(
     audio_controller: &crate::controllers::audio::AudioController,
     subtitles_controller: &crate::controllers::subtitles::SubtitlesController,
     advanced_parameters: &mut Vec<AdvancedParameter>,
+    target_size_megabytes: Option<f64>,
     can_start_batch: bool,
     encoding_is_running: bool,
 ) -> CommandActions {
@@ -604,6 +622,14 @@ fn profile_details(
             });
         });
         ui.label(RichText::new("Updates as settings are adjusted.").weak());
+        if let Some(megabytes) = target_size_megabytes {
+            ui.label(
+                RichText::new(format!(
+                    "Target-size mode: {megabytes:.2} MB per file; -b:v and pass settings are calculated when each file starts."
+                ))
+                .strong(),
+            );
+        }
 
         ui.horizontal_wrapped(|ui| {
             if ui.button("Add advanced parameter...").clicked() {

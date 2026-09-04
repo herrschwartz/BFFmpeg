@@ -1,4 +1,6 @@
-use crate::controllers::audio::{AudioCodec, AudioController, AudioScanResult, AudioScanState};
+use crate::controllers::audio::{
+    AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState,
+};
 use crate::model::{AppModel, AudioStreamInfo};
 use eframe::egui::{self, RichText};
 use std::time::Duration;
@@ -87,6 +89,21 @@ fn show_scan_result(ui: &mut egui::Ui, controller: &mut AudioController, result:
                                                 &mut settings.bitrate_kbps,
                                                 bitrate,
                                                 format!("{bitrate} kbps"),
+                                            );
+                                        }
+                                    });
+                            }
+
+                            if settings.codec != AudioCodec::Passthrough {
+                                ui.label("Channels:");
+                                egui::ComboBox::from_id_salt(("audio_track_channels", index))
+                                    .selected_text(settings.channels.label())
+                                    .show_ui(ui, |ui| {
+                                        for &candidate in &AudioChannels::ALL {
+                                            ui.selectable_value(
+                                                &mut settings.channels,
+                                                candidate,
+                                                candidate.label(),
                                             );
                                         }
                                     });

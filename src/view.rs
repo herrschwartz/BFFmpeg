@@ -71,8 +71,15 @@ impl EncoderApp {
             .controller
             .selected_profile()
             .ok_or_else(|| "No preset is selected.".to_owned())?;
+        let container = self
+            .controller
+            .model
+            .as_ref()
+            .map(|model| model.output_container)
+            .unwrap_or(crate::model::OutputContainer::Mkv);
         Ok(effective_command_arguments(
             profile,
+            container,
             &self.controller.video,
             &self.controller.scale,
             &self.controller.audio,
@@ -97,6 +104,7 @@ impl EncoderApp {
     fn start_preview_encode(&mut self, request: crate::views::files::PreviewEncodeRequest) {
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
+            let clip_settings = self.controller.video.clip_settings()?;
             let target_size_megabytes = self.controller.model.as_ref().and_then(|model| {
                 model
                     .target_size_enabled
@@ -110,6 +118,7 @@ impl EncoderApp {
                 container,
                 arguments,
                 target_size_megabytes,
+                clip_settings,
             )
         });
         self.controller.status_message = match result {
@@ -121,6 +130,7 @@ impl EncoderApp {
     fn start_batch_encode(&mut self) {
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
+            let clip_settings = self.controller.video.clip_settings()?;
             let model = self
                 .controller
                 .model
@@ -136,6 +146,7 @@ impl EncoderApp {
                 container,
                 arguments,
                 target_size_megabytes,
+                clip_settings,
             )
         });
         self.controller.status_message = match result {
@@ -502,10 +513,18 @@ impl eframe::App for EncoderApp {
                 .map(|profile| (selected_profile.clone(), profile));
 
             if let Some((name, profile)) = selected_profile_data {
+                let output_container = self
+                    .controller
+                    .model
+                    .as_ref()
+                    .map(|model| model.output_container)
+                    .unwrap_or(crate::model::OutputContainer::Mkv);
+
                 let command_actions = profile_details(
                     ui,
                     &name,
                     &profile,
+                    output_container,
                     &self.controller.video,
                     &self.controller.scale,
                     &self.controller.audio,
@@ -591,6 +610,7 @@ fn profile_details(
     ui: &mut egui::Ui,
     name: &str,
     profile: &Profile,
+    output_container: crate::model::OutputContainer,
     video_controller: &crate::controllers::video::VideoController,
     scale_controller: &crate::controllers::scale::ScaleController,
     audio_controller: &crate::controllers::audio::AudioController,
@@ -630,6 +650,22 @@ fn profile_details(
                 .strong(),
             );
         }
+        match video_controller.clip_settings() {
+            Ok(Some(clip)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Clip input: -ss {} -t {}",
+                        crate::controllers::video::format_clip_time(clip.start_seconds),
+                        crate::controllers::video::format_clip_time(clip.duration_seconds)
+                    ))
+                    .code(),
+                );
+            }
+            Err(error) => {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            Ok(None) => {}
+        }
 
         ui.horizontal_wrapped(|ui| {
             if ui.button("Add advanced parameter...").clicked() {
@@ -650,6 +686,7 @@ fn profile_details(
 
         let command_arguments = effective_command_arguments(
             profile,
+            output_container,
             video_controller,
             scale_controller,
             audio_controller,
@@ -670,15 +707,19 @@ fn profile_details(
 
 fn effective_command_arguments(
     profile: &Profile,
+    output_container: crate::model::OutputContainer,
     video_controller: &crate::controllers::video::VideoController,
     scale_controller: &crate::controllers::scale::ScaleController,
     audio_controller: &crate::controllers::audio::AudioController,
     subtitles_controller: &crate::controllers::subtitles::SubtitlesController,
     advanced_parameters: &[AdvancedParameter],
 ) -> Vec<String> {
-    let mut arguments = subtitles_controller.apply_ffmpeg_args(audio_controller.apply_ffmpeg_args(
-        scale_controller.apply_ffmpeg_args(video_controller.effective_ffmpeg_args(profile)),
-    ));
+    let mut arguments = subtitles_controller.apply_ffmpeg_args(
+        audio_controller.apply_ffmpeg_args(
+            scale_controller.apply_ffmpeg_args(video_controller.effective_ffmpeg_args(profile)),
+        ),
+        output_container,
+    );
     for parameter in advanced_parameters {
         arguments.extend(parameter.arguments.iter().cloned());
     }

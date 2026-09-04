@@ -1,5 +1,5 @@
 use crate::controllers::files::probe_subtitle_streams;
-use crate::model::{AppModel, SubtitleStreamInfo, VideoFile};
+use crate::model::{AppModel, OutputContainer, SubtitleStreamInfo, VideoFile};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -112,29 +112,47 @@ impl SubtitlesController {
         self.selected_common_tracks.get_mut(index)
     }
 
-    pub fn apply_ffmpeg_args(&self, mut arguments: Vec<String>) -> Vec<String> {
+    pub fn apply_ffmpeg_args(
+        &self,
+        mut arguments: Vec<String>,
+        container: OutputContainer,
+    ) -> Vec<String> {
         let SubtitleScanState::Complete(result) = &self.scan_state else {
+            if container != OutputContainer::Mkv {
+                replace_or_append_subtitle_codec(&mut arguments, container.default_subtitle_codec());
+            }
             return arguments;
         };
+
         if self.passthrough_all_subtitles {
+            if container != OutputContainer::Mkv {
+                replace_or_append_subtitle_codec(&mut arguments, container.default_subtitle_codec());
+            }
             return arguments;
         }
 
         strip_subtitle_codec_arguments(&mut arguments);
         arguments.push("-map".to_owned());
         arguments.push("-0:s".to_owned());
+        let mut has_selected = false;
         for (stream, selected) in result
             .common_tracks
             .iter()
             .zip(&self.selected_common_tracks)
         {
             if *selected {
+                if !container.supports_bitmap_subtitles() && stream.is_bitmap() {
+                    continue;
+                }
                 arguments.push("-map".to_owned());
                 arguments.push(format!("0:{}?", stream.index));
+                has_selected = true;
             }
         }
-        arguments.push("-c:s".to_owned());
-        arguments.push("copy".to_owned());
+        if has_selected {
+            arguments.push("-c:s".to_owned());
+            arguments.push(container.default_subtitle_codec().to_owned());
+        }
         arguments
     }
 
@@ -286,10 +304,33 @@ fn optional_text_matches(first: &Option<String>, second: &Option<String>) -> boo
     }
 }
 
+fn replace_or_append_subtitle_codec(arguments: &mut Vec<String>, codec: &str) {
+    let mut replaced = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        if arguments[index] == "-c:s" || arguments[index].starts_with("-c:s:") {
+            if let Some(next) = arguments.get_mut(index + 1) {
+                *next = codec.to_owned();
+                replaced = true;
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    if !replaced {
+        arguments.push("-c:s".to_owned());
+        arguments.push(codec.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SubtitleFileScan, common_subtitle_tracks, without_common_tracks};
-    use crate::model::SubtitleStreamInfo;
+    use super::{
+        SubtitleFileScan, SubtitleScanResult, SubtitleScanState, SubtitlesController,
+        common_subtitle_tracks, without_common_tracks,
+    };
+    use crate::model::{OutputContainer, SubtitleStreamInfo};
 
     fn subtitle(index: usize, language: &str) -> SubtitleStreamInfo {
         SubtitleStreamInfo {
@@ -320,6 +361,61 @@ mod tests {
         assert_eq!(
             without_common_tracks(&files[0].uncommon_tracks, &common),
             vec![subtitle(3, "spa")]
+        );
+    }
+
+    #[test]
+    fn adapts_subtitle_codec_for_mp4_and_webm() {
+        let controller = SubtitlesController::default();
+        let base_args = vec!["-c:s".to_owned(), "copy".to_owned()];
+
+        let mp4_args = controller.apply_ffmpeg_args(base_args.clone(), OutputContainer::Mp4);
+        assert_eq!(mp4_args, vec!["-c:s", "mov_text"]);
+
+        let webm_args = controller.apply_ffmpeg_args(base_args.clone(), OutputContainer::Webm);
+        assert_eq!(webm_args, vec!["-c:s", "webvtt"]);
+
+        let mkv_args = controller.apply_ffmpeg_args(base_args, OutputContainer::Mkv);
+        assert_eq!(mkv_args, vec!["-c:s", "copy"]);
+    }
+
+    #[test]
+    fn filters_bitmap_subtitles_for_mp4() {
+        let pgs_track = SubtitleStreamInfo {
+            index: 3,
+            language: Some("eng".to_owned()),
+            codec: "hdmv_pgs_subtitle".to_owned(),
+            title: None,
+        };
+        let srt_track = SubtitleStreamInfo {
+            index: 4,
+            language: Some("eng".to_owned()),
+            codec: "subrip".to_owned(),
+            title: None,
+        };
+        let controller = SubtitlesController {
+            passthrough_all_subtitles: false,
+            scan_state: SubtitleScanState::Complete(SubtitleScanResult {
+                total_files: 1,
+                common_tracks: vec![pgs_track, srt_track],
+                uncommon_files: Vec::new(),
+            }),
+            selected_common_tracks: vec![true, true],
+            scan_receiver: None,
+        };
+
+        // For MP4: PGS bitmap track 3 should be omitted, text track 4 kept with mov_text
+        let mp4_args = controller.apply_ffmpeg_args(Vec::new(), OutputContainer::Mp4);
+        assert_eq!(
+            mp4_args,
+            vec!["-map", "-0:s", "-map", "0:4?", "-c:s", "mov_text"]
+        );
+
+        // For MKV: both tracks kept with copy
+        let mkv_args = controller.apply_ffmpeg_args(Vec::new(), OutputContainer::Mkv);
+        assert_eq!(
+            mkv_args,
+            vec!["-map", "-0:s", "-map", "0:3?", "-map", "0:4?", "-c:s", "copy"]
         );
     }
 }

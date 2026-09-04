@@ -70,7 +70,7 @@ pub fn show(
             });
             ui.label(
                 RichText::new(
-                    "BFFmpeg calculates a separate video bitrate for each selected file and leaves headroom for audio and container overhead. 1 MB = 1,000,000 bytes.",
+                    "BFFmpeg calculates a separate video bitrate from each file's effective clip duration and selected audio, then leaves headroom for container overhead. Scaling is applied during the sizing passes. 1 MB = 1,000,000 bytes.",
                 )
                 .weak(),
             );

@@ -1,6 +1,7 @@
 use crate::model::{
     AppModel, AudioStreamInfo, MediaInfo, SubtitleStreamInfo, VideoBitrate, VideoDimensions,
 };
+use crate::process::output_with_timeout;
 use rfd::FileDialog;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct FilesController {
@@ -83,20 +85,20 @@ impl FilesController {
 }
 
 fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
-    let output = ffprobe_command()
+    let mut command = ffprobe_command();
+    command
         .args([
             "-v",
             "error",
             "-show_entries",
-            "format=duration,bit_rate,size:stream=index,codec_type,codec_name,bit_rate,channels,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,color_transfer,color_primaries:stream_tags",
+            "format=duration,bit_rate,size:stream=index,codec_type,codec_name,duration,bit_rate,channels,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,color_transfer,color_primaries:stream_tags",
             "-of",
             "json",
         ])
-        .arg(path)
-        .output()
-        .map_err(|error| {
-            format!("Could not run ffprobe. Ensure FFmpeg is installed and in PATH. ({error})")
-        })?;
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(60)).map_err(|error| {
+        format!("Could not run ffprobe. Ensure FFmpeg is installed and in PATH. ({error})")
+    })?;
 
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -114,6 +116,7 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
         .streams
         .iter()
         .find(|stream| stream.codec_type.as_deref() == Some("video"));
+    let media_duration = resolve_media_duration(&result.format, &result.streams);
     let mut audio_streams = result
         .streams
         .iter()
@@ -135,15 +138,11 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
             }
         })
         .collect::<Vec<_>>();
-    if audio_streams.iter().any(|stream| stream.bitrate.is_none())
-        && let Ok(packet_bitrates) = probe_audio_packet_bitrates(
-            path,
-            result
-                .format
-                .duration
-                .as_deref()
-                .and_then(|value| value.parse::<f64>().ok()),
-        )
+    let has_known_video_bitrate = video_stream.and_then(stream_video_bitrate).is_some();
+    if !has_known_video_bitrate
+        && format_total_bitrate(&result.format, media_duration).is_some()
+        && audio_streams.iter().any(|stream| stream.bitrate.is_none())
+        && let Ok(packet_bitrates) = probe_audio_packet_bitrates(path)
     {
         for stream in &mut audio_streams {
             if stream.bitrate.is_none()
@@ -174,18 +173,14 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
         .collect::<Vec<_>>();
 
     Ok(MediaInfo {
-        duration_seconds: result
-            .format
-            .duration
-            .as_deref()
-            .and_then(|value| value.parse().ok()),
+        duration_seconds: media_duration,
         video_codec: video_stream.and_then(|stream| stream.codec_name.clone()),
         video_dimensions: video_stream.and_then(video_dimensions),
         video_frame_rate: video_stream.and_then(video_frame_rate),
         dynamic_range: video_stream.map(dynamic_range),
         video_bitrate: resolve_video_bitrate(
             video_stream.and_then(stream_video_bitrate),
-            format_total_bitrate(&result.format),
+            format_total_bitrate(&result.format, media_duration),
             &audio_streams,
             video_stream.is_some_and(uses_stream_bitrate_metadata),
         ),
@@ -195,35 +190,153 @@ fn probe_media_file(path: &Path) -> Result<MediaInfo, String> {
 }
 
 pub(crate) fn probe_audio_streams(path: &Path) -> Result<Vec<AudioStreamInfo>, String> {
-    probe_media_file(path).map(|media_info| media_info.audio_streams)
+    let mut command = ffprobe_command();
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index,codec_name,channels,bit_rate:stream_tags",
+            "-of",
+            "json",
+        ])
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(30)).map_err(|error| {
+        format!("Could not run ffprobe: {error}")
+    })?;
+
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if error.is_empty() {
+            "ffprobe could not read audio streams.".to_owned()
+        } else {
+            error
+        });
+    }
+
+    let result: ProbeResult = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not read audio stream metadata: {error}"))?;
+
+    Ok(result
+        .streams
+        .iter()
+        .map(|stream| {
+            let bitrate = stream_audio_bitrate(stream);
+            AudioStreamInfo {
+                index: stream.index.unwrap_or_default(),
+                language: stream_tag_value(&stream.tags, &["language"])
+                    .map(str::to_owned)
+                    .filter(|language| !language.is_empty()),
+                codec: stream
+                    .codec_name
+                    .clone()
+                    .unwrap_or_else(|| "Unknown codec".to_owned()),
+                bitrate: bitrate.map(|(bits_per_second, _)| bits_per_second),
+                bitrate_is_estimated: bitrate.is_some_and(|(_, estimated)| estimated),
+                channels: stream.channels,
+            }
+        })
+        .collect())
 }
 
 pub(crate) fn probe_subtitle_streams(path: &Path) -> Result<Vec<SubtitleStreamInfo>, String> {
-    probe_media_file(path).map(|media_info| media_info.subtitle_streams)
+    let mut command = ffprobe_command();
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=index,codec_name:stream_tags",
+            "-of",
+            "json",
+        ])
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(30)).map_err(|error| {
+        format!("Could not run ffprobe: {error}")
+    })?;
+
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if error.is_empty() {
+            "ffprobe could not read subtitle streams.".to_owned()
+        } else {
+            error
+        });
+    }
+
+    let result: ProbeResult = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not read subtitle stream metadata: {error}"))?;
+
+    Ok(result
+        .streams
+        .iter()
+        .map(|stream| SubtitleStreamInfo {
+            index: stream.index.unwrap_or_default(),
+            language: stream_tag_value(&stream.tags, &["language"])
+                .map(str::to_owned)
+                .filter(|language| !language.is_empty()),
+            codec: stream
+                .codec_name
+                .clone()
+                .unwrap_or_else(|| "Unknown codec".to_owned()),
+            title: stream_tag_value(&stream.tags, &["title"])
+                .map(str::to_owned)
+                .filter(|title| !title.is_empty()),
+        })
+        .collect())
 }
 
 pub(crate) fn probe_video_dimensions(path: &Path) -> Result<VideoDimensions, String> {
-    probe_media_file(path)?.video_dimensions.ok_or_else(|| {
-        "ffprobe did not find a video stream with usable dimensions in this file.".to_owned()
-    })
+    let mut command = ffprobe_command();
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,sample_aspect_ratio",
+            "-of",
+            "json",
+        ])
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(30)).map_err(|error| {
+        format!("Could not run ffprobe: {error}")
+    })?;
+
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if error.is_empty() {
+            "ffprobe could not read video stream.".to_owned()
+        } else {
+            error
+        });
+    }
+
+    let result: ProbeResult = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not read video stream metadata: {error}"))?;
+
+    result
+        .streams
+        .first()
+        .and_then(video_dimensions)
+        .ok_or_else(|| {
+            "ffprobe did not find a video stream with usable dimensions in this file.".to_owned()
+        })
 }
 
-fn probe_audio_packet_bitrates(
-    path: &Path,
-    duration_seconds: Option<f64>,
-) -> Result<BTreeMap<usize, u64>, String> {
-    const SAMPLE_SECONDS: f64 = 60.0;
-    let sample_start = duration_seconds
-        .filter(|duration| duration.is_finite() && *duration > SAMPLE_SECONDS)
-        .map(|duration| ((duration - SAMPLE_SECONDS) / 2.0).max(0.0))
-        .unwrap_or(0.0);
-    let interval = format!("{sample_start:.3}%+{SAMPLE_SECONDS:.0}");
-    let output = ffprobe_command()
+fn probe_audio_packet_bitrates(path: &Path) -> Result<BTreeMap<usize, u64>, String> {
+    let mut command = ffprobe_command();
+    command
         .args([
             "-v",
             "error",
             "-read_intervals",
-            &interval,
+            "%+5",
             "-select_streams",
             "a",
             "-show_entries",
@@ -231,8 +344,8 @@ fn probe_audio_packet_bitrates(
             "-of",
             "json",
         ])
-        .arg(path)
-        .output()
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(10))
         .map_err(|error| format!("Could not sample audio packets: {error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
@@ -324,16 +437,52 @@ fn resolve_video_bitrate(
     }
 }
 
-fn format_total_bitrate(format: &ProbeFormat) -> Option<u64> {
-    format
-        .bit_rate
+fn format_total_bitrate(format: &ProbeFormat, media_duration: Option<f64>) -> Option<u64> {
+    let size_based = || {
+        let bytes = format.size.as_deref()?.parse::<u64>().ok()?;
+        let duration = media_duration.or_else(|| {
+            format
+                .duration
+                .as_deref()
+                .and_then(|duration| duration.parse::<f64>().ok())
+        })?;
+        (bytes > 0 && duration.is_finite() && duration > 0.0)
+            .then_some(((bytes as f64 * 8.0) / duration).round() as u64)
+    };
+    size_based().or_else(|| format.bit_rate.as_deref().and_then(parse_bitrate))
+}
+
+fn resolve_media_duration(format: &ProbeFormat, streams: &[ProbeStream]) -> Option<f64> {
+    let format_duration = format
+        .duration
         .as_deref()
-        .and_then(parse_bitrate)
+        .and_then(|duration| duration.parse::<f64>().ok())
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    let primary_stream_duration = streams
+        .iter()
+        .filter(|stream| matches!(stream.codec_type.as_deref(), Some("video") | Some("audio")))
+        .filter_map(stream_duration)
+        .max_by(f64::total_cmp);
+
+    match (format_duration, primary_stream_duration) {
+        (Some(container), Some(primary))
+            if container > primary + 0.5 && container > primary * 1.05 =>
+        {
+            Some(primary)
+        }
+        (Some(container), _) => Some(container),
+        (None, primary) => primary,
+    }
+}
+
+fn stream_duration(stream: &ProbeStream) -> Option<f64> {
+    stream
+        .duration
+        .as_deref()
+        .and_then(parse_tag_duration)
         .or_else(|| {
-            let bytes = format.size.as_deref()?.parse::<u64>().ok()?;
-            let duration = format.duration.as_deref()?.parse::<f64>().ok()?;
-            (bytes > 0 && duration.is_finite() && duration > 0.0)
-                .then_some(((bytes as f64 * 8.0) / duration).round() as u64)
+            stream_tag_value(&stream.tags, &["DURATION", "DURATION-eng"])
+                .and_then(parse_tag_duration)
         })
 }
 
@@ -509,6 +658,7 @@ struct ProbeStream {
     index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    duration: Option<String>,
     bit_rate: Option<String>,
     channels: Option<u32>,
     width: Option<u32>,
@@ -538,8 +688,9 @@ struct ProbePacket {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProbeFormat, ProbePacket, ProbeStream, audio_packet_bitrates, format_total_bitrate,
-        parse_frame_rate, resolve_video_bitrate, stream_audio_bitrate, stream_video_bitrate,
+        ProbeFormat, ProbePacket, ProbeResult, ProbeStream, audio_packet_bitrates,
+        format_total_bitrate, parse_frame_rate, resolve_media_duration, resolve_video_bitrate,
+        stream_audio_bitrate, stream_video_bitrate,
     };
     use crate::model::{AudioStreamInfo, VideoBitrate};
     use std::collections::BTreeMap;
@@ -619,6 +770,7 @@ mod tests {
             index: Some(1),
             codec_type: Some("video".to_owned()),
             codec_name: Some("h264".to_owned()),
+            duration: None,
             bit_rate: None,
             channels: None,
             width: None,
@@ -643,6 +795,7 @@ mod tests {
             index: Some(1),
             codec_type: Some("video".to_owned()),
             codec_name: Some("h264".to_owned()),
+            duration: None,
             bit_rate: None,
             channels: None,
             width: None,
@@ -670,6 +823,7 @@ mod tests {
             index: Some(1),
             codec_type: Some("audio".to_owned()),
             codec_name: Some("dts".to_owned()),
+            duration: None,
             bit_rate: None,
             channels: Some(6),
             width: None,
@@ -715,12 +869,54 @@ mod tests {
             size: Some("2500000".to_owned()),
         };
 
-        assert_eq!(format_total_bitrate(&format), Some(2_000_000));
+        assert_eq!(format_total_bitrate(&format, Some(10.0)), Some(2_000_000));
+    }
+
+    #[test]
+    fn ignores_subtitle_extended_container_duration_for_clips() {
+        let result: ProbeResult = serde_json::from_str(
+            r#"{
+                "format": {"duration":"1375.2","size":"7979169","bit_rate":"46417"},
+                "streams": [
+                    {"codec_type":"video","tags":{"DURATION":"00:00:30.030000000"}},
+                    {"codec_type":"audio","tags":{"DURATION":"00:00:30.008000000"}},
+                    {"codec_type":"subtitle","duration":"1375.2","tags":{"DURATION":"00:22:55.200000000"}}
+                ]
+            }"#,
+        )
+        .expect("probe fixture");
+
+        let duration = resolve_media_duration(&result.format, &result.streams)
+            .expect("primary stream duration");
+        assert!((duration - 30.03).abs() < 0.001);
+        assert!(
+            format_total_bitrate(&result.format, Some(duration)).expect("size bitrate") > 2_000_000
+        );
     }
 
     #[test]
     fn detects_fractional_video_frame_rate() {
         let frame_rate = parse_frame_rate("24000/1001").expect("frame rate");
         assert!((frame_rate - 23.976).abs() < 0.001);
+    }
+
+    #[test]
+    fn verifies_fast_nas_probe() {
+        let path = std::path::Path::new(r"\\TRUENAS\media\movies\Inglourious Basterds 2009\Inglourious.Basterds.2009.BluRay.1080p.DTS-HDMA.AVC.mkv");
+        if !path.exists() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let audio = super::probe_audio_streams(path).expect("audio streams");
+        let audio_time = start.elapsed();
+        let start2 = std::time::Instant::now();
+        let subs = super::probe_subtitle_streams(path).expect("subtitle streams");
+        let subs_time = start2.elapsed();
+        assert_eq!(audio.len(), 1);
+        assert_eq!(audio[0].codec, "dts");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].codec, "hdmv_pgs_subtitle");
+        assert!(audio_time.as_secs() < 3);
+        assert!(subs_time.as_secs() < 3);
     }
 }

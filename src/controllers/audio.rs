@@ -97,11 +97,47 @@ impl AudioCodec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioChannels {
+    Original,
+    Stereo,
+    Surround51,
+    Mono,
+}
+
+impl AudioChannels {
+    pub const ALL: [Self; 4] = [
+        Self::Original,
+        Self::Stereo,
+        Self::Surround51,
+        Self::Mono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Stereo => "Stereo (2.0)",
+            Self::Surround51 => "5.1 Surround",
+            Self::Mono => "Mono (1.0)",
+        }
+    }
+
+    pub fn channel_count(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Stereo => Some(2),
+            Self::Surround51 => Some(6),
+            Self::Mono => Some(1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AudioTrackSettings {
     pub selected: bool,
     pub codec: AudioCodec,
     pub bitrate_kbps: u32,
+    pub channels: AudioChannels,
 }
 
 impl Default for AudioTrackSettings {
@@ -110,6 +146,7 @@ impl Default for AudioTrackSettings {
             selected: true,
             codec: AudioCodec::Passthrough,
             bitrate_kbps: 0,
+            channels: AudioChannels::Original,
         }
     }
 }
@@ -221,6 +258,25 @@ impl AudioController {
                 arguments.push(format!("-b:a:{output_track_index}"));
                 arguments.push(format!("{}k", settings.bitrate_kbps));
             }
+            let channels_to_apply = match settings.channels.channel_count() {
+                Some(channels) => Some(channels),
+                None if settings.codec == AudioCodec::Opus
+                    && result
+                        .reference_streams
+                        .get(source_track_index)
+                        .and_then(|stream| stream.channels)
+                        == Some(6) =>
+                {
+                    Some(6)
+                }
+                None => None,
+            };
+            if settings.codec != AudioCodec::Passthrough
+                && let Some(channels) = channels_to_apply
+            {
+                arguments.push(format!("-ac:a:{output_track_index}"));
+                arguments.push(channels.to_string());
+            }
             output_track_index += 1;
         }
         arguments
@@ -287,7 +343,10 @@ impl AudioController {
 fn strip_audio_output_arguments(arguments: &mut Vec<String>) {
     let mut index = 0;
     while index < arguments.len() {
-        if arguments[index].starts_with("-c:a") || arguments[index].starts_with("-b:a") {
+        if arguments[index].starts_with("-c:a")
+            || arguments[index].starts_with("-b:a")
+            || arguments[index].starts_with("-ac")
+        {
             arguments.drain(index..(index + 2).min(arguments.len()));
         } else {
             index += 1;
@@ -305,7 +364,11 @@ fn matching_stream_codecs(first: &[AudioStreamInfo], second: &[AudioStreamInfo])
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioCodec, AudioController, AudioScanResult, AudioScanState, AudioTrackSettings};
+    use super::{
+        AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState,
+        AudioTrackSettings,
+    };
+    use crate::model::AudioStreamInfo;
 
     #[test]
     fn excludes_unselected_audio_tracks_from_the_ffmpeg_mapping() {
@@ -321,11 +384,13 @@ mod tests {
                     selected: false,
                     codec: AudioCodec::Passthrough,
                     bitrate_kbps: 0,
+                    channels: AudioChannels::Original,
                 },
                 AudioTrackSettings {
                     selected: true,
                     codec: AudioCodec::Eac3,
                     bitrate_kbps: 640,
+                    channels: AudioChannels::Original,
                 },
             ],
             scan_receiver: None,
@@ -342,6 +407,75 @@ mod tests {
             arguments,
             vec![
                 "-map", "0", "-map", "-0:a", "-map", "0:a:1?", "-c:a:0", "eac3", "-b:a:0", "640k"
+            ]
+        );
+    }
+
+    #[test]
+    fn applies_audio_downmix_channels() {
+        let controller = AudioController {
+            passthrough_all_audio: false,
+            scan_state: AudioScanState::Complete(AudioScanResult {
+                total_files: 1,
+                reference_streams: Vec::new(),
+                mismatches: Vec::new(),
+            }),
+            track_settings: vec![AudioTrackSettings {
+                selected: true,
+                codec: AudioCodec::Aac,
+                bitrate_kbps: 192,
+                channels: AudioChannels::Stereo,
+            }],
+            scan_receiver: None,
+        };
+
+        let arguments = controller.apply_ffmpeg_args(vec![
+            "-map".to_owned(),
+            "0".to_owned(),
+            "-c:a".to_owned(),
+            "copy".to_owned(),
+        ]);
+
+        assert_eq!(
+            arguments,
+            vec![
+                "-map", "0", "-map", "-0:a", "-map", "0:a:0?", "-c:a:0", "aac", "-b:a:0", "192k",
+                "-ac:a:0", "2"
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_6_channel_audio_to_5_1_for_opus_even_when_original_is_selected() {
+        let controller = AudioController {
+            passthrough_all_audio: false,
+            scan_state: AudioScanState::Complete(AudioScanResult {
+                total_files: 1,
+                reference_streams: vec![AudioStreamInfo {
+                    index: 1,
+                    language: Some("eng".to_owned()),
+                    codec: "eac3".to_owned(),
+                    bitrate: Some(448_000),
+                    bitrate_is_estimated: false,
+                    channels: Some(6),
+                }],
+                mismatches: Vec::new(),
+            }),
+            track_settings: vec![AudioTrackSettings {
+                selected: true,
+                codec: AudioCodec::Opus,
+                bitrate_kbps: 128,
+                channels: AudioChannels::Original,
+            }],
+            scan_receiver: None,
+        };
+
+        let arguments = controller.apply_ffmpeg_args(vec!["-c:a".to_owned(), "copy".to_owned()]);
+        assert_eq!(
+            arguments,
+            vec![
+                "-map", "-0:a", "-map", "0:a:0?", "-c:a:0", "libopus", "-b:a:0", "128k",
+                "-ac:a:0", "6"
             ]
         );
     }

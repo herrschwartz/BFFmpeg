@@ -51,6 +51,9 @@ pub struct VideoController {
     settings: Option<VideoSettings>,
     pub retain_current_frame_rate: bool,
     pub target_frame_rate: f64,
+    pub clip_enabled: bool,
+    pub clip_start: String,
+    pub clip_duration: String,
 }
 
 impl Default for VideoController {
@@ -59,8 +62,17 @@ impl Default for VideoController {
             settings: None,
             retain_current_frame_rate: true,
             target_frame_rate: 23.976,
+            clip_enabled: false,
+            clip_start: "00:00:00".to_owned(),
+            clip_duration: "00:00:30".to_owned(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipSettings {
+    pub start_seconds: f64,
+    pub duration_seconds: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +180,21 @@ impl VideoController {
         self.settings.as_mut()
     }
 
+    pub fn clip_settings(&self) -> Result<Option<ClipSettings>, String> {
+        if !self.clip_enabled {
+            return Ok(None);
+        }
+        let start_seconds = parse_clip_time(&self.clip_start)
+            .ok_or_else(|| "Enter a valid clip start time, such as 00:01:30.500.".to_owned())?;
+        let duration_seconds = parse_clip_time(&self.clip_duration)
+            .filter(|duration| *duration > 0.0)
+            .ok_or_else(|| "Enter a clip duration greater than zero.".to_owned())?;
+        Ok(Some(ClipSettings {
+            start_seconds,
+            duration_seconds,
+        }))
+    }
+
     pub fn effective_ffmpeg_args(&self, profile: &Profile) -> Vec<String> {
         let mut arguments = profile.ffmpeg_args.clone();
         if let Some(settings) = &self.settings {
@@ -202,6 +229,45 @@ impl VideoController {
         }
         arguments
     }
+}
+
+pub fn format_clip_time(seconds: f64) -> String {
+    let total_milliseconds = (seconds.max(0.0) * 1_000.0).round() as u64;
+    let hours = total_milliseconds / 3_600_000;
+    let minutes = (total_milliseconds % 3_600_000) / 60_000;
+    let whole_seconds = (total_milliseconds % 60_000) / 1_000;
+    let milliseconds = total_milliseconds % 1_000;
+    if milliseconds == 0 {
+        format!("{hours:02}:{minutes:02}:{whole_seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{whole_seconds:02}.{milliseconds:03}")
+    }
+}
+
+fn parse_clip_time(value: &str) -> Option<f64> {
+    let parts = value.trim().split(':').collect::<Vec<_>>();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let numbers = parts
+        .iter()
+        .map(|part| part.parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if numbers
+        .iter()
+        .any(|number| !number.is_finite() || *number < 0.0)
+    {
+        return None;
+    }
+    let seconds = match numbers.as_slice() {
+        [seconds] => *seconds,
+        [minutes, seconds] if *seconds < 60.0 => minutes * 60.0 + seconds,
+        [hours, minutes, seconds] if *minutes < 60.0 && *seconds < 60.0 => {
+            hours * 3_600.0 + minutes * 60.0 + seconds
+        }
+        _ => return None,
+    };
+    seconds.is_finite().then_some(seconds)
 }
 
 impl VideoSettings {
@@ -517,6 +583,7 @@ fn frame_rate_argument(frame_rate: f64) -> String {
 mod tests {
     use super::{
         VideoController, VideoEncoder, VideoSettings, VideoTune, argument_value, dictionary_value,
+        format_clip_time, parse_clip_time,
     };
     use crate::model::Profile;
 
@@ -620,5 +687,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn parses_and_formats_clip_timecodes() {
+        assert_eq!(parse_clip_time("90.5"), Some(90.5));
+        assert_eq!(parse_clip_time("01:30.500"), Some(90.5));
+        assert_eq!(parse_clip_time("01:02:03.250"), Some(3_723.25));
+        assert_eq!(parse_clip_time("00:60"), None);
+        assert_eq!(format_clip_time(3_723.25), "01:02:03.250");
+        assert_eq!(format_clip_time(59.9996), "00:01:00");
+    }
+
+    #[test]
+    fn validates_enabled_clip_settings() {
+        let mut controller = VideoController::default();
+        assert_eq!(controller.clip_settings().expect("disabled clip"), None);
+        controller.clip_enabled = true;
+        controller.clip_start = "00:10".to_owned();
+        controller.clip_duration = "00:00:20.5".to_owned();
+
+        let clip = controller
+            .clip_settings()
+            .expect("valid clip")
+            .expect("enabled clip");
+        assert_eq!(clip.start_seconds, 10.0);
+        assert_eq!(clip.duration_seconds, 20.5);
     }
 }

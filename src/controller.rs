@@ -177,7 +177,10 @@ impl AppController {
     pub fn set_current_folder(&mut self, folder: PathBuf) {
         if let Some(model) = &mut self.model {
             model.set_current_folder(folder);
-            self.status_message = format!("Opened {}", model.current_folder.display());
+            self.status_message = model
+                .folder_scan_error
+                .clone()
+                .unwrap_or_else(|| format!("Opened {}", model.current_folder.display()));
         }
 
         self.refresh_for_batch_selection();

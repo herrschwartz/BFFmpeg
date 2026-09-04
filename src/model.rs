@@ -43,6 +43,18 @@ impl OutputContainer {
             Self::Webm => "webm",
         }
     }
+
+    pub fn default_subtitle_codec(self) -> &'static str {
+        match self {
+            Self::Mkv => "copy",
+            Self::Mp4 => "mov_text",
+            Self::Webm => "webvtt",
+        }
+    }
+
+    pub fn supports_bitmap_subtitles(self) -> bool {
+        matches!(self, Self::Mkv)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +74,7 @@ pub struct MediaInfo {
     pub dynamic_range: Option<String>,
     pub video_bitrate: Option<VideoBitrate>,
     pub audio_streams: Vec<AudioStreamInfo>,
+    #[allow(dead_code)]
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
 }
 
@@ -94,6 +107,20 @@ pub struct SubtitleStreamInfo {
     pub language: Option<String>,
     pub codec: String,
     pub title: Option<String>,
+}
+
+impl SubtitleStreamInfo {
+    pub fn is_bitmap(&self) -> bool {
+        matches!(
+            self.codec.as_str(),
+            "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvdsub" | "dvb_subtitle" | "xsub"
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn is_text(&self) -> bool {
+        !self.is_bitmap()
+    }
 }
 
 #[derive(Debug)]

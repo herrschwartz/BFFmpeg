@@ -33,7 +33,9 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut SubtitlesContr
             ));
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        SubtitleScanState::Complete(result) => show_scan_result(ui, controller, result),
+        SubtitleScanState::Complete(result) => {
+            show_scan_result(ui, controller, result, model.output_container)
+        }
     }
 }
 
@@ -41,6 +43,7 @@ fn show_scan_result(
     ui: &mut egui::Ui,
     controller: &mut SubtitlesController,
     result: SubtitleScanResult,
+    output_container: crate::model::OutputContainer,
 ) {
     if result.total_files == 0 {
         ui.label("No video files are available to scan.");
@@ -61,7 +64,24 @@ fn show_scan_result(
             ui.label(RichText::new("Select the tracks to keep in the batch output.").weak());
             ui.add_space(4.0);
             for (index, stream) in result.common_tracks.iter().enumerate() {
-                if let Some(selected) = controller.common_track_selected_mut(index) {
+                let is_unsupported_bitmap =
+                    !output_container.supports_bitmap_subtitles() && stream.is_bitmap();
+                if is_unsupported_bitmap {
+                    ui.add_enabled_ui(false, |ui| {
+                        let mut disabled_sel = false;
+                        ui.checkbox(
+                            &mut disabled_sel,
+                            format!(
+                                "{} (bitmap — omitted in {})",
+                                format_subtitle_track(stream),
+                                output_container.label()
+                            ),
+                        )
+                        .on_hover_text(
+                            "Bitmap subtitles (e.g. PGS, VOBSUB) cannot be packaged into MP4 or WebM containers. Switch to MKV to include them.",
+                        );
+                    });
+                } else if let Some(selected) = controller.common_track_selected_mut(index) {
                     ui.checkbox(selected, format_subtitle_track(stream));
                 }
             }

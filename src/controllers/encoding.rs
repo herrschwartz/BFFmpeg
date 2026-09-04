@@ -1,9 +1,11 @@
-use crate::controllers::files::probe_audio_streams;
+use crate::controllers::files::{probe_audio_streams, probe_subtitle_streams};
+use crate::controllers::video::ClipSettings;
 use crate::model::{AudioStreamInfo, OutputContainer, VideoFile};
+use crate::process::{SleepInhibitor, output_with_timeout};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PREVIEW_DURATION_SECONDS: f64 = 30.0;
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 const TARGET_SIZE_HEADROOM: f64 = 0.96;
 const TARGET_SIZE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1_024;
 const MINIMUM_VIDEO_BITRATE: u64 = 50_000;
@@ -82,8 +85,10 @@ struct EncodeJob {
     input_path: PathBuf,
     file_name: String,
     output_path: PathBuf,
-    preview_start_seconds: Option<f64>,
-    preview_duration_seconds: Option<f64>,
+    container: OutputContainer,
+    start_seconds: Option<f64>,
+    duration_seconds: Option<f64>,
+    target_duration_seconds: Option<f64>,
 }
 
 enum EncodingUpdate {
@@ -134,6 +139,7 @@ impl EncodingController {
         container: OutputContainer,
         ffmpeg_args: Vec<String>,
         target_size_megabytes: Option<f64>,
+        clip_settings: Option<ClipSettings>,
     ) -> Result<(), String> {
         if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
             return Err(
@@ -142,8 +148,13 @@ impl EncodingController {
             );
         }
 
-        let preview_duration = duration_seconds.min(PREVIEW_DURATION_SECONDS);
-        let preview_start = ((duration_seconds - preview_duration) / 2.0).max(0.0);
+        let (clip_start, clip_duration) = effective_clip_window(
+            duration_seconds,
+            clip_settings.map(|clip| clip.start_seconds),
+            clip_settings.map(|clip| clip.duration_seconds),
+        )?;
+        let preview_duration = clip_duration.min(PREVIEW_DURATION_SECONDS);
+        let preview_start = clip_start + ((clip_duration - preview_duration) / 2.0).max(0.0);
         let output_path = available_output_path(preview_output_path(
             &output_directory,
             &input_path,
@@ -155,8 +166,10 @@ impl EncodingController {
                 input_path,
                 file_name,
                 output_path,
-                preview_start_seconds: Some(preview_start),
-                preview_duration_seconds: Some(preview_duration),
+                container,
+                start_seconds: Some(preview_start),
+                duration_seconds: Some(preview_duration),
+                target_duration_seconds: Some(clip_duration),
             }],
             ffmpeg_args,
             target_size_megabytes,
@@ -170,6 +183,7 @@ impl EncodingController {
         container: OutputContainer,
         ffmpeg_args: Vec<String>,
         target_size_megabytes: Option<f64>,
+        clip_settings: Option<ClipSettings>,
     ) -> Result<(), String> {
         if video_files.is_empty() {
             return Err("There are no video files to encode.".to_owned());
@@ -185,8 +199,10 @@ impl EncodingController {
                 )),
                 input_path: file.path,
                 file_name: file.name,
-                preview_start_seconds: None,
-                preview_duration_seconds: None,
+                container,
+                start_seconds: clip_settings.map(|clip| clip.start_seconds),
+                duration_seconds: clip_settings.map(|clip| clip.duration_seconds),
+                target_duration_seconds: None,
             })
             .collect();
         self.start(
@@ -302,6 +318,7 @@ impl EncodingController {
         self.update_receiver = Some(receiver);
 
         thread::spawn(move || {
+            let _sleep_inhibitor = SleepInhibitor::acquire();
             for (index, job) in jobs.iter().enumerate() {
                 if sender
                     .send(EncodingUpdate::FileStarted {
@@ -355,13 +372,31 @@ fn encode_job(
             output_directory.display()
         )
     })?;
+    let _ = sender.send(EncodingUpdate::Phase(
+        "Checking input and output access".to_owned(),
+    ));
+    verify_job_access(job, output_directory)?;
 
-    let progress_probe = probe_progress_info(&job.input_path);
-    let expected_duration = job
-        .preview_duration_seconds
-        .or(progress_probe.duration_seconds);
-    let expected_frames = job
-        .preview_duration_seconds
+    let _ = sender.send(EncodingUpdate::Phase("Reading source metadata".to_owned()));
+    let progress_probe = probe_progress_info(&job.input_path)?;
+    let windowed = job.start_seconds.is_some() || job.duration_seconds.is_some();
+    let mut effective_job = job.clone();
+    let expected_duration = if windowed {
+        if let Some(source_duration) = progress_probe.duration_seconds {
+            let (start_seconds, duration_seconds) =
+                effective_clip_window(source_duration, job.start_seconds, job.duration_seconds)?;
+            effective_job.start_seconds = Some(start_seconds);
+            effective_job.duration_seconds = Some(duration_seconds);
+            Some(duration_seconds)
+        } else {
+            job.duration_seconds
+        }
+    } else {
+        progress_probe.duration_seconds
+    };
+    let expected_frames = windowed
+        .then_some(expected_duration)
+        .flatten()
         .and_then(|duration| {
             progress_probe
                 .frame_rate
@@ -381,14 +416,22 @@ fn encode_job(
         return Ok(());
     }
 
+    if target_size_bytes.is_some() {
+        let _ = sender.send(EncodingUpdate::Phase(
+            "Calculating target-size stream budget".to_owned(),
+        ));
+    }
     let target_plan = target_size_bytes
         .map(|target_bytes| {
-            let duration = progress_probe.duration_seconds.ok_or_else(|| {
-                format!(
-                    "Target-size mode needs a usable duration for {}.",
-                    job.file_name
-                )
-            })?;
+            let duration = job
+                .target_duration_seconds
+                .or(expected_duration)
+                .ok_or_else(|| {
+                    format!(
+                        "Target-size mode needs a usable output duration for {}.",
+                        job.file_name
+                    )
+                })?;
             build_target_size_plan(&job.input_path, ffmpeg_args, target_bytes, duration)
         })
         .transpose()?;
@@ -396,6 +439,14 @@ fn encode_job(
         .as_ref()
         .map(|plan| plan.arguments.clone())
         .unwrap_or_else(|| ffmpeg_args.to_vec());
+    sanitize_container_subtitles(&mut job_arguments, &job.input_path, job.container);
+    if windowed {
+        // Source chapter endpoints can extend Matroska/WebM's reported container
+        // duration beyond a clipped stream. Rebuilding partial chapter tables is
+        // ambiguous, so clipped outputs intentionally omit inherited chapters.
+        strip_argument(&mut job_arguments, "-map_chapters");
+        job_arguments.extend(["-map_chapters".to_owned(), "-1".to_owned()]);
+    }
     let two_pass = target_plan.as_ref().is_some_and(|plan| plan.two_pass);
     let pass_logs = two_pass.then(|| PassLogFiles::new(file_index));
 
@@ -406,18 +457,22 @@ fn encode_job(
             plan.audio_bitrate / 1_000
         )));
         let mut analysis_arguments = job_arguments.clone();
+        if plan.video_first_mapping {
+            retain_video_only_mapping(&mut analysis_arguments);
+        }
         append_pass_arguments(&mut analysis_arguments, 1, pass_logs.prefix());
         let progress_file = ProgressFile::new(file_index);
         let mut command = monitored_ffmpeg_command(progress_file.path(), true);
-        append_input_arguments(&mut command, job);
+        append_input_arguments(&mut command, &effective_job);
+        command.args(&analysis_arguments);
+        append_output_duration(&mut command, &effective_job);
         command
-            .args(&analysis_arguments)
             .args(["-an", "-sn", "-dn", "-f", "null"])
             .arg(null_output_path());
         run_monitored_command(
             command,
             progress_file.path(),
-            job,
+            &effective_job,
             expected_duration,
             expected_frames,
             0.0,
@@ -447,13 +502,15 @@ fn encode_job(
     }
     let progress_file = ProgressFile::new(file_index);
     let mut command = monitored_ffmpeg_command(progress_file.path(), false);
-    append_input_arguments(&mut command, job);
-    command.args(&job_arguments).arg(&job.output_path);
+    append_input_arguments(&mut command, &effective_job);
+    command.args(&job_arguments);
+    append_output_duration(&mut command, &effective_job);
+    command.arg(&job.output_path);
     let (stage_start, stage_span) = if two_pass { (0.45, 0.55) } else { (0.0, 1.0) };
     run_monitored_command(
         command,
         progress_file.path(),
-        job,
+        &effective_job,
         expected_duration,
         expected_frames,
         stage_start,
@@ -462,6 +519,21 @@ fn encode_job(
         total_files,
         sender,
     )?;
+
+    if windowed {
+        let _ = sender.send(EncodingUpdate::Phase(
+            "Validating clipped output metadata".to_owned(),
+        ));
+        validate_clipped_output(
+            &job.output_path,
+            expected_duration.ok_or_else(|| {
+                format!(
+                    "Could not validate the clip duration for {}.",
+                    job.file_name
+                )
+            })?,
+        )?;
+    }
 
     let _ = sender.send(EncodingUpdate::FileProgress {
         file_progress: 1.0,
@@ -486,14 +558,47 @@ fn monitored_ffmpeg_command(progress_path: &Path, overwrite: bool) -> Command {
     command
 }
 
+fn verify_job_access(job: &EncodeJob, output_directory: &Path) -> Result<(), String> {
+    let mut input = fs::File::open(&job.input_path)
+        .map_err(|error| format!("Could not open input {}: {error}", job.input_path.display()))?;
+    let mut first_byte = [0_u8; 1];
+    input
+        .read_exact(&mut first_byte)
+        .map_err(|error| format!("Could not read input {}: {error}", job.input_path.display()))?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let test_path = output_directory.join(format!(
+        ".bffmpeg-write-test-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let write_result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&test_path)
+        .and_then(|mut file| file.write_all(b"BFFmpeg output access test"));
+    let _ = fs::remove_file(&test_path);
+    write_result.map_err(|error| {
+        format!(
+            "Could not write to output folder {}: {error}",
+            output_directory.display()
+        )
+    })
+}
+
 fn append_input_arguments(command: &mut Command, job: &EncodeJob) {
-    if let Some(start_seconds) = job.preview_start_seconds {
+    if let Some(start_seconds) = job.start_seconds {
         command.args(["-ss", &format_seconds(start_seconds)]);
     }
-    if let Some(duration_seconds) = job.preview_duration_seconds {
+    command.arg("-i").arg(&job.input_path);
+}
+
+fn append_output_duration(command: &mut Command, job: &EncodeJob) {
+    if let Some(duration_seconds) = job.duration_seconds {
         command.args(["-t", &format_seconds(duration_seconds)]);
     }
-    command.arg("-i").arg(&job.input_path);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,7 +634,9 @@ fn run_monitored_command(
     let mut progress_offset = 0_u64;
     let mut pending_progress = Vec::new();
     let mut last_stage_progress = 0.0_f32;
+    let last_progress_at = std::cell::Cell::new(Instant::now());
     let mut report_progress = |line: &str| {
+        last_progress_at.set(Instant::now());
         if let Some(average_fps) = parse_progress_fps(line) {
             let _ = sender.send(EncodingUpdate::AverageFps(average_fps));
         }
@@ -570,7 +677,24 @@ fn run_monitored_command(
             .map_err(|error| format!("Could not monitor ffmpeg for {}: {error}", job.file_name))?
         {
             Some(status) => break status,
-            None => thread::sleep(PROGRESS_POLL_INTERVAL),
+            None => {
+                if last_progress_at.get().elapsed() >= FFMPEG_STALL_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let detail = stderr_reader.join().unwrap_or_default();
+                    let detail = detail.trim();
+                    return Err(if detail.is_empty() {
+                        format!(
+                            "FFmpeg produced no progress for {} seconds while encoding {}. Check network connectivity and source/output permissions.",
+                            FFMPEG_STALL_TIMEOUT.as_secs(),
+                            job.file_name
+                        )
+                    } else {
+                        format!("FFmpeg stalled while encoding {}: {detail}", job.file_name)
+                    });
+                }
+                thread::sleep(PROGRESS_POLL_INTERVAL)
+            }
         }
     };
     read_new_progress_records(
@@ -610,6 +734,31 @@ struct TargetSizePlan {
     video_bitrate: u64,
     audio_bitrate: u64,
     two_pass: bool,
+    video_first_mapping: bool,
+}
+
+fn effective_clip_window(
+    source_duration: f64,
+    start_seconds: Option<f64>,
+    duration_seconds: Option<f64>,
+) -> Result<(f64, f64), String> {
+    let start_seconds = start_seconds.unwrap_or(0.0);
+    if !source_duration.is_finite() || source_duration <= 0.0 {
+        return Err("The source does not have a usable duration.".to_owned());
+    }
+    if !start_seconds.is_finite() || start_seconds < 0.0 || start_seconds >= source_duration {
+        return Err(format!(
+            "Clip start {} is outside a source that is {} long.",
+            format_seconds(start_seconds),
+            format_seconds(source_duration)
+        ));
+    }
+    let available_duration = source_duration - start_seconds;
+    let duration_seconds = duration_seconds.unwrap_or(available_duration);
+    if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+        return Err("Clip duration must be greater than zero.".to_owned());
+    }
+    Ok((start_seconds, duration_seconds.min(available_duration)))
 }
 
 fn target_size_bytes(megabytes: f64) -> Result<u64, String> {
@@ -640,6 +789,7 @@ fn build_target_size_plan(
     let encoder = last_argument_value(ffmpeg_args, "-c:v").unwrap_or_default();
     let two_pass = matches!(encoder, "libx264" | "libx265" | "libsvtav1" | "libaom-av1");
     let mut arguments = ffmpeg_args.to_vec();
+    let video_first_mapping = two_pass && normalize_two_pass_stream_mapping(&mut arguments);
     strip_video_rate_control_arguments(&mut arguments);
     arguments.push("-b:v".to_owned());
     arguments.push(video_bitrate.to_string());
@@ -660,6 +810,7 @@ fn build_target_size_plan(
         video_bitrate,
         audio_bitrate,
         two_pass,
+        video_first_mapping,
     })
 }
 
@@ -778,6 +929,57 @@ fn argument_values<'a>(arguments: &'a [String], option: &str) -> Vec<&'a str> {
         .collect()
 }
 
+fn normalize_two_pass_stream_mapping(arguments: &mut Vec<String>) -> bool {
+    let maps = argument_values(arguments, "-map")
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let has_all_input_map = maps.iter().any(|map| map.trim_end_matches('?') == "0");
+    if !has_all_input_map {
+        return false;
+    }
+
+    let mut index = 0;
+    while index < arguments.len() {
+        if arguments[index] == "-map" {
+            arguments.drain(index..(index + 2).min(arguments.len()));
+        } else {
+            index += 1;
+        }
+    }
+
+    for stream_type in ["v", "a", "s", "t", "d"] {
+        let negative_all = maps
+            .iter()
+            .any(|map| map.trim_end_matches('?') == format!("-0:{stream_type}"));
+        if !negative_all {
+            arguments.extend(["-map".to_owned(), format!("0:{stream_type}?")]);
+        }
+        for map in maps.iter().filter(|map| {
+            let selector = map.trim_start_matches('-').trim_end_matches('?');
+            selector.starts_with(&format!("0:{stream_type}:"))
+        }) {
+            arguments.extend(["-map".to_owned(), map.clone()]);
+        }
+    }
+    true
+}
+
+fn retain_video_only_mapping(arguments: &mut Vec<String>) {
+    let mut index = 0;
+    while index < arguments.len() {
+        if arguments[index] == "-map"
+            && arguments
+                .get(index + 1)
+                .is_some_and(|map| !map.trim_start_matches('-').starts_with("0:v"))
+        {
+            arguments.drain(index..(index + 2).min(arguments.len()));
+        } else {
+            index += 1;
+        }
+    }
+}
+
 fn last_argument_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
     arguments
         .windows(2)
@@ -844,8 +1046,9 @@ struct ProgressProbe {
     frame_rate: Option<f64>,
 }
 
-fn probe_progress_info(path: &Path) -> ProgressProbe {
-    let output = ffprobe_command()
+fn probe_progress_info(path: &Path) -> Result<ProgressProbe, String> {
+    let mut command = ffprobe_command();
+    command
         .args([
             "-v",
             "error",
@@ -854,15 +1057,110 @@ fn probe_progress_info(path: &Path) -> ProgressProbe {
             "-of",
             "json",
         ])
-        .arg(path)
-        .output();
-    let Ok(output) = output else {
-        return ProgressProbe::default();
-    };
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(60))
+        .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
     if !output.status.success() {
-        return ProgressProbe::default();
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "ffprobe could not inspect {}: {detail}",
+            path.display()
+        ));
     }
-    parse_progress_probe(&output.stdout).unwrap_or_default()
+    parse_progress_probe(&output.stdout)
+        .ok_or_else(|| format!("ffprobe returned invalid metadata for {}.", path.display()))
+}
+
+fn validate_clipped_output(path: &Path, expected_duration: f64) -> Result<(), String> {
+    const DURATION_TOLERANCE_SECONDS: f64 = 1.0;
+
+    let mut command = ffprobe_command();
+    command
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,size,bit_rate:stream=codec_type,duration:stream_tags",
+            "-of",
+            "json",
+        ])
+        .arg(path);
+    let output = output_with_timeout(&mut command, Duration::from_secs(60))
+        .map_err(|error| format!("Could not validate {}: {error}", path.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "The clip was encoded, but ffprobe could not validate its metadata: {detail}"
+        ));
+    }
+
+    let probe: DurationProbe = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not parse clipped output metadata: {error}"))?;
+    let format = probe
+        .format
+        .as_ref()
+        .ok_or_else(|| "The clipped output does not contain format metadata.".to_owned())?;
+    let container_duration = format
+        .duration
+        .as_deref()
+        .and_then(parse_duration_value)
+        .ok_or_else(|| "The clipped output does not report a usable duration.".to_owned())?;
+    if (container_duration - expected_duration).abs() > DURATION_TOLERANCE_SECONDS {
+        return Err(format!(
+            "The clip streams were encoded, but the container reports {:.3} seconds instead of {:.3}. The output was left in place for inspection.",
+            container_duration, expected_duration
+        ));
+    }
+
+    if let Some(stream_duration) = probe
+        .streams
+        .iter()
+        .filter_map(duration_from_stream)
+        .max_by(f64::total_cmp)
+        && stream_duration > expected_duration + DURATION_TOLERANCE_SECONDS
+    {
+        return Err(format!(
+            "An output stream reports {:.3} seconds for a {:.3}-second clip. The output was left in place for inspection.",
+            stream_duration, expected_duration
+        ));
+    }
+
+    Ok(())
+}
+
+fn sanitize_container_subtitles(
+    arguments: &mut Vec<String>,
+    input_path: &Path,
+    container: OutputContainer,
+) {
+    if container == OutputContainer::Mkv {
+        return;
+    }
+
+    let default_codec = container.default_subtitle_codec();
+    let mut index = 0;
+    while index < arguments.len() {
+        if arguments[index] == "-c:s" || arguments[index].starts_with("-c:s:") {
+            if let Some(val) = arguments.get_mut(index + 1)
+                && val == "copy"
+            {
+                *val = default_codec.to_owned();
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+
+    // Drop bitmap subtitle streams (e.g. PGS, VOBSUB) that cannot be packaged into MP4 or WebM
+    if let Ok(subtitles) = probe_subtitle_streams(input_path) {
+        for sub in subtitles {
+            if sub.is_bitmap() {
+                arguments.push("-map".to_owned());
+                arguments.push(format!("-0:{}?", sub.index));
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1252,13 +1550,14 @@ fn parse_timecode(value: &str) -> Option<f64> {
 mod tests {
     use super::{
         EncodeJob, EncodingKind, ProgressFile, apply_output_metadata_policy, batch_output_path,
-        calculate_target_video_bitrate, command_without_window, encode_job,
-        estimated_output_audio_bitrate, last_argument_value, parse_duration_probe,
-        parse_progress_fps, parse_progress_frame, parse_progress_probe, parse_progress_seconds,
-        preview_output_path, progress_position, read_new_progress_records,
+        calculate_target_video_bitrate, command_without_window, effective_clip_window, encode_job,
+        estimated_output_audio_bitrate, last_argument_value, normalize_two_pass_stream_mapping,
+        parse_duration_probe, parse_progress_fps, parse_progress_frame, parse_progress_probe,
+        parse_progress_seconds, preview_output_path, progress_position, read_new_progress_records,
+        retain_video_only_mapping, sanitize_container_subtitles,
         strip_video_rate_control_arguments,
     };
-    use crate::model::AudioStreamInfo;
+    use crate::model::{AudioStreamInfo, OutputContainer};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::Path;
@@ -1375,7 +1674,20 @@ mod tests {
         fs::create_dir_all(&fixture_directory).expect("fixture directory");
         let input_path = fixture_directory.join("input.mkv");
         let output_path = fixture_directory.join("output.webm");
-        let fixture_status = command_without_window("ffmpeg")
+        let chapters_path = fixture_directory.join("chapters.ffmeta");
+        let subtitles_path = fixture_directory.join("subtitles.srt");
+        fs::write(
+            &chapters_path,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Full source\n",
+        )
+        .expect("chapter fixture");
+        fs::write(
+            &subtitles_path,
+            "1\n00:00:00,000 --> 00:00:05,000\nLong subtitle cue\n",
+        )
+        .expect("subtitle fixture");
+        let mut fixture_command = command_without_window("ffmpeg");
+        fixture_command
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -1389,16 +1701,37 @@ mod tests {
                 "lavfi",
                 "-i",
                 "sine=frequency=1000:duration=5",
+                "-f",
+                "ffmetadata",
+                "-i",
+            ])
+            .arg(&chapters_path)
+            .args(["-f", "srt", "-i"])
+            .arg(&subtitles_path)
+            .args([
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-map",
+                "3:s",
+                "-map",
+                "0:v",
+                "-map_metadata",
+                "2",
+                "-map_chapters",
+                "2",
                 "-c:v",
                 "ffv1",
                 "-c:a",
                 "pcm_s16le",
+                "-c:s",
+                "srt",
             ])
             .arg(&input_path)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("generate fixture");
+            .stderr(Stdio::null());
+        let fixture_status = fixture_command.status().expect("generate fixture");
         assert!(fixture_status.success());
 
         let arguments = apply_output_metadata_policy(
@@ -1417,6 +1750,8 @@ mod tests {
                 "libopus",
                 "-b:a",
                 "64k",
+                "-c:s",
+                "webvtt",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -1426,8 +1761,10 @@ mod tests {
             input_path,
             file_name: "input.mkv".to_owned(),
             output_path: output_path.clone(),
-            preview_start_seconds: None,
-            preview_duration_seconds: None,
+            container: OutputContainer::Webm,
+            start_seconds: Some(1.0),
+            duration_seconds: Some(2.0),
+            target_duration_seconds: None,
         };
         let (sender, _receiver) = std::sync::mpsc::channel();
 
@@ -1445,6 +1782,32 @@ mod tests {
         let output_size = fs::metadata(&output_path).expect("output metadata").len();
         assert!(output_size > 0);
         assert!(output_size <= 500_000);
+        let duration_output = command_without_window("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:chapter=start_time,end_time",
+                "-of",
+                "json",
+            ])
+            .arg(&output_path)
+            .output()
+            .expect("probe clipped output");
+        assert!(duration_output.status.success());
+        let probe: serde_json::Value =
+            serde_json::from_slice(&duration_output.stdout).expect("clipped output probe JSON");
+        let output_duration = probe["format"]["duration"]
+            .as_str()
+            .and_then(|duration| duration.parse::<f64>().ok())
+            .expect("output duration");
+        assert!((1.8..=2.1).contains(&output_duration));
+        assert!(
+            probe["chapters"]
+                .as_array()
+                .is_none_or(|chapters| chapters.is_empty()),
+            "clipped outputs must not inherit chapters beyond their stream duration"
+        );
         let _ = fs::remove_dir_all(fixture_directory);
     }
 
@@ -1508,6 +1871,20 @@ mod tests {
     }
 
     #[test]
+    fn clip_duration_drives_the_target_size_bitrate_budget() {
+        let (start, clipped_duration) =
+            effective_clip_window(100.0, Some(90.0), Some(20.0)).expect("clamped clip");
+        assert_eq!(start, 90.0);
+        assert_eq!(clipped_duration, 10.0);
+
+        let clipped_bitrate = calculate_target_video_bitrate(20_000_000, clipped_duration, 128_000)
+            .expect("clipped budget");
+        let full_bitrate =
+            calculate_target_video_bitrate(20_000_000, 100.0, 128_000).expect("full budget");
+        assert!(clipped_bitrate > full_bitrate * 9);
+    }
+
+    #[test]
     fn budgets_only_the_selected_reencoded_audio_tracks() {
         let streams = vec![
             AudioStreamInfo {
@@ -1564,6 +1941,32 @@ mod tests {
     }
 
     #[test]
+    fn two_pass_mapping_keeps_video_at_output_index_zero() {
+        let mut arguments = [
+            "-map",
+            "0",
+            "-map",
+            "-0:a",
+            "-map",
+            "0:a:1?",
+            "-c:v",
+            "libsvtav1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+        assert!(normalize_two_pass_stream_mapping(&mut arguments));
+        let maps = super::argument_values(&arguments, "-map");
+        assert_eq!(maps.first(), Some(&"0:v?"));
+        assert!(maps.contains(&"0:a:1?"));
+        assert!(!maps.contains(&"0:a?"));
+
+        retain_video_only_mapping(&mut arguments);
+        assert_eq!(super::argument_values(&arguments, "-map"), vec!["0:v?"]);
+    }
+
+    #[test]
     fn generates_safe_output_names() {
         let input = Path::new(r"D:\media\Episode 01.mkv");
         let output_directory = Path::new(r"D:\media\out");
@@ -1575,5 +1978,17 @@ mod tests {
             preview_output_path(output_directory, input, "mkv"),
             Path::new(r"D:\media\out\Episode 01_preview.mkv")
         );
+    }
+
+    #[test]
+    fn sanitizes_subtitles_for_mp4_container() {
+        let mut arguments = vec![
+            "-c:v".to_owned(),
+            "libx264".to_owned(),
+            "-c:s".to_owned(),
+            "copy".to_owned(),
+        ];
+        sanitize_container_subtitles(&mut arguments, Path::new("test.mkv"), OutputContainer::Mp4);
+        assert_eq!(arguments, vec!["-c:v", "libx264", "-c:s", "mov_text"]);
     }
 }

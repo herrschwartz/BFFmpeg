@@ -3,11 +3,8 @@ use crate::controllers::subtitles::{
 };
 use crate::model::{AppModel, SubtitleStreamInfo};
 use eframe::egui::{self, RichText};
-use std::time::Duration;
 
 pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut SubtitlesController) {
-    controller.poll_scan();
-
     ui.heading("Subtitles");
     let response = ui.checkbox(
         &mut controller.passthrough_all_subtitles,
@@ -18,31 +15,37 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut SubtitlesContr
     }
 
     if controller.passthrough_all_subtitles {
-        ui.label(
-            RichText::new("All source subtitle streams will be copied without filtering.").weak(),
-        );
+        let description = if model.output_container.supports_bitmap_subtitles() {
+            "All source subtitle tracks are retained, including bitmap subtitles."
+        } else {
+            "Text subtitles are converted for the output container. Bitmap subtitles are omitted."
+        };
+        ui.label(RichText::new(description).weak());
         return;
     }
 
     ui.add_space(12.0);
-    match controller.scan_state().clone() {
+    let (scan_state, settings) = controller.view_parts();
+    match scan_state {
         SubtitleScanState::Idle => {}
+        SubtitleScanState::Failed(error) => {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
         SubtitleScanState::Scanning { scanned, total } => {
             ui.label(format!(
                 "Scanning subtitle streams: {scanned} of {total} files…"
             ));
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         SubtitleScanState::Complete(result) => {
-            show_scan_result(ui, controller, result, model.output_container)
+            show_scan_result(ui, settings, result, model.output_container)
         }
     }
 }
 
 fn show_scan_result(
     ui: &mut egui::Ui,
-    controller: &mut SubtitlesController,
-    result: SubtitleScanResult,
+    settings: &mut [bool],
+    result: &SubtitleScanResult,
     output_container: crate::model::OutputContainer,
 ) {
     if result.total_files == 0 {
@@ -81,7 +84,7 @@ fn show_scan_result(
                             "Bitmap subtitles (e.g. PGS, VOBSUB) cannot be packaged into MP4 or WebM containers. Switch to MKV to include them.",
                         );
                     });
-                } else if let Some(selected) = controller.common_track_selected_mut(index) {
+                } else if let Some(selected) = settings.get_mut(index) {
                     ui.checkbox(selected, format_subtitle_track(stream));
                 }
             }

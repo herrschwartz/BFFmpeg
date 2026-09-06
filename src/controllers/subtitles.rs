@@ -1,21 +1,18 @@
-use crate::controllers::files::probe_subtitle_streams;
+use crate::arguments::set_scoped_values as replace_or_append_subtitle_codec;
+use crate::media::inspect_cancellable;
+use crate::media::matching_subtitle_tracks;
+
 use crate::model::{AppModel, OutputContainer, SubtitleStreamInfo, VideoFile};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
+use crate::scan::{ScanState, ScanWorker};
 
 pub struct SubtitlesController {
     pub passthrough_all_subtitles: bool,
     scan_state: SubtitleScanState,
     selected_common_tracks: Vec<bool>,
-    scan_receiver: Option<Receiver<SubtitleScanUpdate>>,
+    scan_receiver: Option<ScanWorker<SubtitleScanResult>>,
 }
 
-#[derive(Clone)]
-pub enum SubtitleScanState {
-    Idle,
-    Scanning { scanned: usize, total: usize },
-    Complete(SubtitleScanResult),
-}
+pub type SubtitleScanState = ScanState<SubtitleScanResult>;
 
 #[derive(Clone)]
 pub struct SubtitleScanResult {
@@ -31,11 +28,6 @@ pub struct SubtitleFileScan {
     pub error: Option<String>,
 }
 
-enum SubtitleScanUpdate {
-    Progress { scanned: usize, total: usize },
-    Complete(SubtitleScanResult),
-}
-
 impl Default for SubtitlesController {
     fn default() -> Self {
         Self {
@@ -48,6 +40,31 @@ impl Default for SubtitlesController {
 }
 
 impl SubtitlesController {
+    pub fn mapping_reference(&self) -> Result<Option<Vec<SubtitleStreamInfo>>, String> {
+        if self.passthrough_all_subtitles {
+            return Ok(None);
+        }
+        match &self.scan_state {
+            SubtitleScanState::Failed(error) => Err(error.clone()),
+            SubtitleScanState::Complete(result)
+                if result.total_files > 0
+                    && result
+                        .uncommon_files
+                        .iter()
+                        .all(|file| file.error.is_none()) =>
+            {
+                Ok(Some(result.common_tracks.clone()))
+            }
+            SubtitleScanState::Complete(_) => {
+                Err("Resolve subtitle inspection errors before encoding.".to_owned())
+            }
+            _ => Err("Wait for subtitle inspection to finish before encoding.".to_owned()),
+        }
+    }
+    pub fn is_scanning(&self) -> bool {
+        self.scan_receiver.is_some()
+    }
+
     pub fn update_passthrough(&mut self, model: &AppModel) {
         if self.passthrough_all_subtitles {
             self.scan_receiver = None;
@@ -63,53 +80,23 @@ impl SubtitlesController {
         self.scan_state = SubtitleScanState::Idle;
         self.selected_common_tracks.clear();
 
-        if !self.passthrough_all_subtitles {
+        if !self.passthrough_all_subtitles && !model.folder_loading {
             self.start_subtitle_scan(&model.video_files);
         }
     }
 
     pub fn poll_scan(&mut self) {
-        loop {
-            let update = match &self.scan_receiver {
-                Some(receiver) => receiver.try_recv(),
-                None => return,
+        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state) {
+            self.selected_common_tracks = if let ScanState::Complete(result) = &self.scan_state {
+                vec![false; result.common_tracks.len()]
+            } else {
+                Vec::new()
             };
-
-            match update {
-                Ok(SubtitleScanUpdate::Progress { scanned, total }) => {
-                    self.scan_state = SubtitleScanState::Scanning { scanned, total };
-                }
-                Ok(SubtitleScanUpdate::Complete(result)) => {
-                    self.selected_common_tracks = vec![false; result.common_tracks.len()];
-                    self.scan_state = SubtitleScanState::Complete(result);
-                    self.scan_receiver = None;
-                    return;
-                }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.selected_common_tracks.clear();
-                    self.scan_state = SubtitleScanState::Complete(SubtitleScanResult {
-                        total_files: 0,
-                        common_tracks: Vec::new(),
-                        uncommon_files: vec![SubtitleFileScan {
-                            file_name: "Subtitle scan".to_owned(),
-                            uncommon_tracks: Vec::new(),
-                            error: Some("The subtitle-scan task ended unexpectedly.".to_owned()),
-                        }],
-                    });
-                    self.scan_receiver = None;
-                    return;
-                }
-            }
         }
     }
 
-    pub fn scan_state(&self) -> &SubtitleScanState {
-        &self.scan_state
-    }
-
-    pub fn common_track_selected_mut(&mut self, index: usize) -> Option<&mut bool> {
-        self.selected_common_tracks.get_mut(index)
+    pub fn view_parts(&mut self) -> (&SubtitleScanState, &mut [bool]) {
+        (&self.scan_state, &mut self.selected_common_tracks)
     }
 
     pub fn apply_ffmpeg_args(
@@ -119,14 +106,22 @@ impl SubtitlesController {
     ) -> Vec<String> {
         let SubtitleScanState::Complete(result) = &self.scan_state else {
             if container != OutputContainer::Mkv {
-                replace_or_append_subtitle_codec(&mut arguments, container.default_subtitle_codec());
+                replace_or_append_subtitle_codec(
+                    &mut arguments,
+                    "-c:s",
+                    container.default_subtitle_codec(),
+                );
             }
             return arguments;
         };
 
         if self.passthrough_all_subtitles {
             if container != OutputContainer::Mkv {
-                replace_or_append_subtitle_codec(&mut arguments, container.default_subtitle_codec());
+                replace_or_append_subtitle_codec(
+                    &mut arguments,
+                    "-c:s",
+                    container.default_subtitle_codec(),
+                );
             }
             return arguments;
         }
@@ -157,72 +152,43 @@ impl SubtitlesController {
     }
 
     fn start_subtitle_scan(&mut self, video_files: &[VideoFile]) {
-        let files = video_files
-            .iter()
-            .filter(|file| file.selected_for_batch)
-            .cloned()
-            .collect::<Vec<_>>();
-        let total = files.len();
-        let (sender, receiver) = mpsc::channel();
         self.selected_common_tracks.clear();
-        self.scan_receiver = Some(receiver);
-        self.scan_state = SubtitleScanState::Scanning { scanned: 0, total };
-
-        thread::spawn(move || {
-            let mut file_scans = Vec::with_capacity(total);
-
-            for (index, file) in files.iter().enumerate() {
-                let scan = match probe_subtitle_streams(&file.path) {
-                    Ok(streams) => SubtitleFileScan {
-                        file_name: file.name.clone(),
-                        uncommon_tracks: streams,
-                        error: None,
-                    },
-                    Err(error) => SubtitleFileScan {
-                        file_name: file.name.clone(),
-                        uncommon_tracks: Vec::new(),
-                        error: Some(error),
-                    },
-                };
-                file_scans.push(scan);
-
-                if sender
-                    .send(SubtitleScanUpdate::Progress {
-                        scanned: index + 1,
-                        total,
-                    })
-                    .is_err()
-                {
-                    return;
+        let worker = ScanWorker::start(
+            video_files,
+            |file, cancel| match inspect_cancellable(&file.path, cancel) {
+                Ok(info) => SubtitleFileScan {
+                    file_name: file.name.clone(),
+                    uncommon_tracks: info.info.subtitle_streams.clone(),
+                    error: None,
+                },
+                Err(error) => SubtitleFileScan {
+                    file_name: file.name.clone(),
+                    uncommon_tracks: Vec::new(),
+                    error: Some(error),
+                },
+            },
+            |mut files| {
+                let common_tracks = common_subtitle_tracks(&files);
+                for scan in &mut files {
+                    if scan.error.is_none() {
+                        scan.uncommon_tracks =
+                            without_common_tracks(&scan.uncommon_tracks, &common_tracks);
+                    }
                 }
-            }
-
-            let common_tracks = common_subtitle_tracks(&file_scans);
-            for scan in &mut file_scans {
-                if scan.error.is_none() {
-                    scan.uncommon_tracks =
-                        without_common_tracks(&scan.uncommon_tracks, &common_tracks);
+                SubtitleScanResult {
+                    total_files: files.len(),
+                    common_tracks,
+                    uncommon_files: files,
                 }
-            }
-
-            let _ = sender.send(SubtitleScanUpdate::Complete(SubtitleScanResult {
-                total_files: total,
-                common_tracks,
-                uncommon_files: file_scans,
-            }));
-        });
+            },
+        );
+        self.scan_state = worker.initial_state();
+        self.scan_receiver = Some(worker);
     }
 }
 
 fn strip_subtitle_codec_arguments(arguments: &mut Vec<String>) {
-    let mut index = 0;
-    while index < arguments.len() {
-        if arguments[index].starts_with("-c:s") {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        } else {
-            index += 1;
-        }
-    }
+    crate::arguments::remove(arguments, "-c:s");
 }
 
 fn common_subtitle_tracks(file_scans: &[SubtitleFileScan]) -> Vec<SubtitleStreamInfo> {
@@ -288,40 +254,6 @@ fn without_common_tracks(
         .zip(common_matches)
         .filter_map(|(track, is_common)| (!is_common).then_some(track.clone()))
         .collect()
-}
-
-fn matching_subtitle_tracks(first: &SubtitleStreamInfo, second: &SubtitleStreamInfo) -> bool {
-    first.codec.eq_ignore_ascii_case(&second.codec)
-        && optional_text_matches(&first.language, &second.language)
-        && optional_text_matches(&first.title, &second.title)
-}
-
-fn optional_text_matches(first: &Option<String>, second: &Option<String>) -> bool {
-    match (first.as_deref(), second.as_deref()) {
-        (Some(first), Some(second)) => first.eq_ignore_ascii_case(second),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn replace_or_append_subtitle_codec(arguments: &mut Vec<String>, codec: &str) {
-    let mut replaced = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        if arguments[index] == "-c:s" || arguments[index].starts_with("-c:s:") {
-            if let Some(next) = arguments.get_mut(index + 1) {
-                *next = codec.to_owned();
-                replaced = true;
-            }
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    if !replaced {
-        arguments.push("-c:s".to_owned());
-        arguments.push(codec.to_owned());
-    }
 }
 
 #[cfg(test)]
@@ -415,7 +347,9 @@ mod tests {
         let mkv_args = controller.apply_ffmpeg_args(Vec::new(), OutputContainer::Mkv);
         assert_eq!(
             mkv_args,
-            vec!["-map", "-0:s", "-map", "0:3?", "-map", "0:4?", "-c:s", "copy"]
+            vec![
+                "-map", "-0:s", "-map", "0:3?", "-map", "0:4?", "-c:s", "copy"
+            ]
         );
     }
 }

@@ -1,13 +1,11 @@
 use crate::controllers::audio::{
-    AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState,
+    AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState, AudioTrackSettings,
 };
+use crate::media_values::format_bitrate;
 use crate::model::{AppModel, AudioStreamInfo};
 use eframe::egui::{self, RichText};
-use std::time::Duration;
 
 pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut AudioController) {
-    controller.poll_scan();
-
     ui.heading("Audio");
     let response = ui.checkbox(
         &mut controller.passthrough_all_audio,
@@ -25,20 +23,26 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut AudioControlle
     }
 
     ui.add_space(12.0);
-    let scan_state = controller.scan_state().clone();
+    let (scan_state, settings) = controller.view_parts();
     match scan_state {
         AudioScanState::Idle => {}
+        AudioScanState::Failed(error) => {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
         AudioScanState::Scanning { scanned, total } => {
             ui.label(format!(
                 "Scanning audio streams: {scanned} of {total} files…"
             ));
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        AudioScanState::Complete(result) => show_scan_result(ui, controller, result),
+        AudioScanState::Complete(result) => show_scan_result(ui, settings, result),
     }
 }
 
-fn show_scan_result(ui: &mut egui::Ui, controller: &mut AudioController, result: AudioScanResult) {
+fn show_scan_result(
+    ui: &mut egui::Ui,
+    settings: &mut [AudioTrackSettings],
+    result: &AudioScanResult,
+) {
     if result.total_files == 0 {
         ui.label("No video files are available to scan.");
     } else if result.mismatches.is_empty() {
@@ -51,14 +55,14 @@ fn show_scan_result(ui: &mut egui::Ui, controller: &mut AudioController, result:
         for (index, stream) in result.reference_streams.iter().enumerate() {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    if let Some(settings) = controller.track_settings_mut(index) {
+                    if let Some(settings) = settings.get_mut(index) {
                         ui.checkbox(&mut settings.selected, format!("Track {}", index + 1));
                     }
                     ui.label(stream_identifier(stream));
                 });
                 ui.label(format_track(stream));
 
-                if let Some(settings) = controller.track_settings_mut(index) {
+                if let Some(settings) = settings.get_mut(index) {
                     ui.add_enabled_ui(settings.selected, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Codec:");
@@ -175,13 +179,5 @@ fn stream_list(streams: &[AudioStreamInfo]) -> String {
             .map(|stream| format!("{} {}", stream_identifier(stream), stream.codec))
             .collect::<Vec<_>>()
             .join(", ")
-    }
-}
-
-fn format_bitrate(bits_per_second: u64) -> String {
-    if bits_per_second >= 1_000_000 {
-        format!("{:.2} Mbps", bits_per_second as f64 / 1_000_000.0)
-    } else {
-        format!("{:.0} kbps", bits_per_second as f64 / 1_000.0)
     }
 }

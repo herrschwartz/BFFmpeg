@@ -18,6 +18,32 @@ pub struct AppController {
 }
 
 impl AppController {
+    pub fn poll_background_tasks(&mut self) {
+        let mut folder_changed = false;
+        if let Some(model) = &mut self.model {
+            folder_changed = self.files.poll_folder(model);
+            if folder_changed {
+                self.status_message = model
+                    .folder_scan_error
+                    .clone()
+                    .unwrap_or_else(|| format!("Opened {}", model.current_folder.display()));
+            }
+            self.files.poll_media_info(model);
+        }
+        if folder_changed {
+            self.refresh_for_batch_selection();
+        }
+        self.audio.poll_scan();
+        self.subtitles.poll_scan();
+        self.scale.poll_scan();
+    }
+    pub fn is_inspecting(&self) -> bool {
+        self.files.is_scanning()
+            || self.audio.is_scanning()
+            || self.subtitles.is_scanning()
+            || self.scale.is_scanning()
+    }
+
     pub fn new() -> Self {
         let mut controller = Self {
             model: None,
@@ -47,6 +73,8 @@ impl AppController {
                     model.selected_profile = previous_selection;
                 }
                 self.status_message = format!("Loaded {}", model.config_path.display());
+                let folder = model.current_folder.clone();
+                self.files.open_folder(&mut model, folder, None);
                 self.model = Some(model);
                 self.sync_video_settings();
             }
@@ -151,38 +179,18 @@ impl AppController {
             return;
         };
 
-        self.set_current_folder(folder);
-        let mut selected_supported_file = false;
-        if let Some(model) = &mut self.model {
-            if let Some(index) = model.video_files.iter().position(|file| file.path == path) {
-                for file in &mut model.video_files {
-                    file.selected_for_batch = false;
-                }
-                model.video_files[index].selected_for_batch = true;
-                self.files.select_video_file(model, index);
-                self.status_message = format!("Selected {}", path.display());
-                selected_supported_file = true;
-            } else {
-                self.status_message = format!(
-                    "Opened {}, but the selected file is not a supported video format.",
-                    path.display()
-                );
-            }
-        }
-        if selected_supported_file {
-            self.refresh_for_batch_selection();
-        }
+        self.open_folder(folder, Some(path));
     }
 
     pub fn set_current_folder(&mut self, folder: PathBuf) {
-        if let Some(model) = &mut self.model {
-            model.set_current_folder(folder);
-            self.status_message = model
-                .folder_scan_error
-                .clone()
-                .unwrap_or_else(|| format!("Opened {}", model.current_folder.display()));
-        }
+        self.open_folder(folder, None);
+    }
 
+    fn open_folder(&mut self, folder: PathBuf, selection: Option<PathBuf>) {
+        if let Some(model) = &mut self.model {
+            self.status_message = format!("Opening {}…", folder.display());
+            self.files.open_folder(model, folder, selection);
+        }
         self.refresh_for_batch_selection();
     }
 

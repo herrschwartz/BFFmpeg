@@ -1,9 +1,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod arguments;
 mod controller;
 mod controllers;
+mod library;
+mod media;
+mod media_values;
 mod model;
 mod process;
+mod scan;
+#[cfg(test)]
+mod test_support;
 mod view;
 mod views;
 

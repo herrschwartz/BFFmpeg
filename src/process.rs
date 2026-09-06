@@ -2,10 +2,61 @@ use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn check(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Encoding cancelled.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Always reap an owned child, including early returns from monitoring errors.
+pub struct ManagedChild(pub std::process::Child);
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn command_without_window(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+pub fn output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> io::Result<Output> {
+    cancel.check()?;
     let files = TemporaryOutputFiles::new();
     let stdout = File::create(&files.stdout)?;
     let stderr = File::create(&files.stderr)?;
@@ -13,15 +64,14 @@ pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Resu
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
 
-    let mut child = command.spawn()?;
+    let mut child = ManagedChild(command.spawn()?);
     let started_at = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        cancel.check()?;
+        if let Some(status) = child.0.try_wait()? {
             break status;
         }
         if started_at.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -110,5 +160,48 @@ impl Drop for SleepInhibitor {
                 SetThreadExecutionState(ES_CONTINUOUS);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDirectory;
+
+    #[test]
+    #[ignore = "child process fixture; launched by the cancellation test"]
+    fn process_fixture() {
+        if let Some(path) = std::env::var_os("BFFMPEG_PROCESS_FIXTURE") {
+            std::fs::write(path, b"ready").unwrap();
+            thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn cancels_and_reaps_a_running_probe_process() {
+        let directory = TestDirectory::new();
+        let marker = directory.path().join("ready");
+        let cancel = CancellationToken::default();
+        let worker_cancel = cancel.clone();
+        let worker_marker = marker.clone();
+        let worker = thread::spawn(move || {
+            let mut command =
+                command_without_window(std::env::current_exe().unwrap().to_str().unwrap());
+            command
+                .args(["--exact", "process::tests::process_fixture", "--ignored"])
+                .env("BFFMPEG_PROCESS_FIXTURE", worker_marker);
+            output_with_timeout(&mut command, Duration::from_secs(10), &worker_cancel)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ready = marker.exists();
+        let started = Instant::now();
+        cancel.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(ready, "child must actually run before cancellation");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

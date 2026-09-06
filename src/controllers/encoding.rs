@@ -1,9 +1,11 @@
-use crate::controllers::files::{probe_audio_streams, probe_subtitle_streams};
+use crate::arguments::{
+    remove as strip_argument, value as last_argument_value, values as argument_values,
+};
 use crate::controllers::video::ClipSettings;
-use crate::model::{AudioStreamInfo, OutputContainer, VideoFile};
-use crate::process::{SleepInhibitor, output_with_timeout};
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use crate::media::{self, MediaInspection};
+use crate::media_values::parse_time as parse_timecode;
+use crate::model::{AudioStreamInfo, OutputContainer, SubtitleStreamInfo, VideoFile};
+use crate::process::{CancellationToken, ManagedChild, SleepInhibitor, command_without_window};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +20,72 @@ const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 const TARGET_SIZE_HEADROOM: f64 = 0.96;
 const TARGET_SIZE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1_024;
 const MINIMUM_VIDEO_BITRATE: u64 = 50_000;
+
+/// Snapshot of the user's settings. Stream indexes are resolved anew for each input.
+#[derive(Default)]
+pub struct EncodingOptions {
+    pub arguments: Vec<String>,
+    pub advanced_arguments: Vec<String>,
+    pub audio_reference: Option<Vec<AudioStreamInfo>>,
+    pub subtitle_reference: Option<Vec<SubtitleStreamInfo>>,
+}
+
+impl EncodingOptions {
+    fn resolve(&self, inspection: &MediaInspection) -> Result<Vec<String>, String> {
+        let audio_positions = self
+            .audio_reference
+            .as_ref()
+            .map(|reference| media::resolve_audio_tracks(reference, &inspection.info.audio_streams))
+            .transpose()?;
+        let subtitle_positions = self
+            .subtitle_reference
+            .as_ref()
+            .map(|reference| {
+                media::resolve_subtitle_tracks(reference, &inspection.info.subtitle_streams)
+            })
+            .transpose()?;
+        let mut arguments = self.arguments.clone();
+        for index in 0..arguments.len().saturating_sub(1) {
+            if arguments[index] != "-map" {
+                continue;
+            }
+            let value = &arguments[index + 1];
+            if let Some(positions) = &audio_positions
+                && let Some(position) = value
+                    .strip_prefix("0:a:")
+                    .and_then(|value| value.trim_end_matches('?').parse::<usize>().ok())
+            {
+                let actual = positions
+                    .get(position)
+                    .ok_or("Invalid selected audio track.")?;
+                arguments[index + 1] = format!("0:a:{actual}");
+            } else if let (Some(reference), Some(positions)) =
+                (&self.subtitle_reference, &subtitle_positions)
+                && let Some(stream_index) = value
+                    .strip_prefix("0:")
+                    .and_then(|value| value.trim_end_matches('?').parse::<usize>().ok())
+                && let Some(position) = reference
+                    .iter()
+                    .position(|stream| stream.index == stream_index)
+            {
+                arguments[index + 1] = format!(
+                    "0:{}",
+                    inspection.info.subtitle_streams[positions[position]].index
+                );
+            }
+        }
+        // UI track selection uses subtractive mappings and requires an initial map.
+        if arguments
+            .windows(2)
+            .find(|pair| pair[0] == "-map")
+            .is_some_and(|pair| pair[1].starts_with('-'))
+        {
+            arguments.splice(0..0, ["-map".to_owned(), "0".to_owned()]);
+        }
+        arguments.extend(self.advanced_arguments.iter().cloned());
+        Ok(apply_output_metadata_policy(arguments))
+    }
+}
 
 const STALE_TRACK_STATISTIC_TAGS: &[&str] = &[
     "BPS",
@@ -75,9 +143,12 @@ pub struct EncodingProgress {
     pub phase: String,
 }
 
+#[derive(Default)]
 pub struct EncodingController {
     progress: Option<EncodingProgress>,
     update_receiver: Option<Receiver<EncodingUpdate>>,
+    cancellation: CancellationToken,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -110,18 +181,17 @@ enum EncodingUpdate {
         total_files: usize,
     },
     Failed(String),
-}
-
-impl Default for EncodingController {
-    fn default() -> Self {
-        Self {
-            progress: None,
-            update_receiver: None,
-        }
-    }
+    Cancelled,
 }
 
 impl EncodingController {
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.is_running() && self.cancellation.is_cancelled()
+    }
     pub fn is_running(&self) -> bool {
         self.progress.is_some()
     }
@@ -137,7 +207,7 @@ impl EncodingController {
         duration_seconds: f64,
         output_directory: PathBuf,
         container: OutputContainer,
-        ffmpeg_args: Vec<String>,
+        options: EncodingOptions,
         target_size_megabytes: Option<f64>,
         clip_settings: Option<ClipSettings>,
     ) -> Result<(), String> {
@@ -171,7 +241,7 @@ impl EncodingController {
                 duration_seconds: Some(preview_duration),
                 target_duration_seconds: Some(clip_duration),
             }],
-            ffmpeg_args,
+            options,
             target_size_megabytes,
         )
     }
@@ -181,7 +251,7 @@ impl EncodingController {
         video_files: Vec<VideoFile>,
         output_directory: PathBuf,
         container: OutputContainer,
-        ffmpeg_args: Vec<String>,
+        options: EncodingOptions,
         target_size_megabytes: Option<f64>,
         clip_settings: Option<ClipSettings>,
     ) -> Result<(), String> {
@@ -205,12 +275,7 @@ impl EncodingController {
                 target_duration_seconds: None,
             })
             .collect();
-        self.start(
-            EncodingKind::Batch,
-            jobs,
-            ffmpeg_args,
-            target_size_megabytes,
-        )
+        self.start(EncodingKind::Batch, jobs, options, target_size_megabytes)
     }
 
     pub fn poll(&mut self) -> Option<String> {
@@ -270,6 +335,11 @@ impl EncodingController {
                         EncodingKind::Batch => format!("Completed encoding {total_files} file(s)."),
                     });
                 }
+                Ok(EncodingUpdate::Cancelled) => {
+                    self.progress = None;
+                    self.update_receiver = None;
+                    return Some("Encoding cancelled. Completed files are kept; an unfinished output may remain.".to_owned());
+                }
                 Ok(EncodingUpdate::Failed(error)) => {
                     self.progress = None;
                     self.update_receiver = None;
@@ -289,13 +359,14 @@ impl EncodingController {
         &mut self,
         kind: EncodingKind,
         jobs: Vec<EncodeJob>,
-        ffmpeg_args: Vec<String>,
+        options: EncodingOptions,
         target_size_megabytes: Option<f64>,
     ) -> Result<(), String> {
         if self.is_running() {
             return Err("An encode is already in progress.".to_owned());
         }
-        let ffmpeg_args = apply_output_metadata_policy(ffmpeg_args);
+        self.cancellation = CancellationToken::default();
+        let cancel = self.cancellation.clone();
         let target_size_bytes = target_size_megabytes.map(target_size_bytes).transpose()?;
         let first_job = jobs
             .first()
@@ -317,9 +388,13 @@ impl EncodingController {
         });
         self.update_receiver = Some(receiver);
 
-        thread::spawn(move || {
+        self.worker = Some(thread::spawn(move || {
             let _sleep_inhibitor = SleepInhibitor::acquire();
             for (index, job) in jobs.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    let _ = sender.send(EncodingUpdate::Cancelled);
+                    return;
+                }
                 if sender
                     .send(EncodingUpdate::FileStarted {
                         file_name: job.file_name.clone(),
@@ -333,33 +408,44 @@ impl EncodingController {
 
                 if let Err(error) = encode_job(
                     job,
-                    &ffmpeg_args,
+                    &options,
                     target_size_bytes,
-                    kind,
+                    &cancel,
                     index,
                     total_files,
                     &sender,
                 ) {
-                    let _ = sender.send(EncodingUpdate::Failed(error));
+                    let update = if cancel.is_cancelled() {
+                        EncodingUpdate::Cancelled
+                    } else {
+                        EncodingUpdate::Failed(error)
+                    };
+                    let _ = sender.send(update);
                     return;
                 }
             }
 
-            let _ = sender.send(EncodingUpdate::Completed { kind, total_files });
-        });
+            let update = if cancel.is_cancelled() {
+                EncodingUpdate::Cancelled
+            } else {
+                EncodingUpdate::Completed { kind, total_files }
+            };
+            let _ = sender.send(update);
+        }));
         Ok(())
     }
 }
 
 fn encode_job(
     job: &EncodeJob,
-    ffmpeg_args: &[String],
+    options: &EncodingOptions,
     target_size_bytes: Option<u64>,
-    kind: EncodingKind,
+    cancel: &CancellationToken,
     file_index: usize,
     total_files: usize,
     sender: &mpsc::Sender<EncodingUpdate>,
 ) -> Result<(), String> {
+    cancel.check().map_err(|error| error.to_string())?;
     let output_directory = job.output_path.parent().ok_or_else(|| {
         format!(
             "Could not determine the output folder for {}.",
@@ -378,11 +464,19 @@ fn encode_job(
     verify_job_access(job, output_directory)?;
 
     let _ = sender.send(EncodingUpdate::Phase("Reading source metadata".to_owned()));
-    let progress_probe = probe_progress_info(&job.input_path)?;
+    let inspection = if target_size_bytes.is_some() {
+        media::inspect_with_bitrates(&job.input_path, cancel)?
+    } else {
+        media::inspect_cancellable(&job.input_path, cancel)?
+    };
+    let resolved_arguments = options
+        .resolve(&inspection)
+        .map_err(|error| format!("{}: {error}", job.file_name))?;
+    let ffmpeg_args = resolved_arguments.as_slice();
     let windowed = job.start_seconds.is_some() || job.duration_seconds.is_some();
     let mut effective_job = job.clone();
     let expected_duration = if windowed {
-        if let Some(source_duration) = progress_probe.duration_seconds {
+        if let Some(source_duration) = inspection.info.duration_seconds {
             let (start_seconds, duration_seconds) =
                 effective_clip_window(source_duration, job.start_seconds, job.duration_seconds)?;
             effective_job.start_seconds = Some(start_seconds);
@@ -392,17 +486,18 @@ fn encode_job(
             job.duration_seconds
         }
     } else {
-        progress_probe.duration_seconds
+        inspection.info.duration_seconds
     };
     let expected_frames = windowed
         .then_some(expected_duration)
         .flatten()
         .and_then(|duration| {
-            progress_probe
-                .frame_rate
+            inspection
+                .info
+                .video_frame_rate
                 .map(|frame_rate| (duration * frame_rate).round() as u64)
         })
-        .or(progress_probe.total_frames)
+        .or(inspection.total_frames)
         .filter(|frames| *frames > 0);
     if sender
         .send(EncodingUpdate::FileProgress {
@@ -432,14 +527,23 @@ fn encode_job(
                         job.file_name
                     )
                 })?;
-            build_target_size_plan(&job.input_path, ffmpeg_args, target_bytes, duration)
+            build_target_size_plan(
+                &inspection.info.audio_streams,
+                ffmpeg_args,
+                target_bytes,
+                duration,
+            )
         })
         .transpose()?;
     let mut job_arguments = target_plan
         .as_ref()
         .map(|plan| plan.arguments.clone())
         .unwrap_or_else(|| ffmpeg_args.to_vec());
-    sanitize_container_subtitles(&mut job_arguments, &job.input_path, job.container);
+    sanitize_container_subtitles(
+        &mut job_arguments,
+        &inspection.info.subtitle_streams,
+        job.container,
+    );
     if windowed {
         // Source chapter endpoints can extend Matroska/WebM's reported container
         // duration beyond a clipped stream. Rebuilding partial chapter tables is
@@ -480,6 +584,7 @@ fn encode_job(
             file_index,
             total_files,
             sender,
+            cancel,
         )?;
     }
 
@@ -518,13 +623,14 @@ fn encode_job(
         file_index,
         total_files,
         sender,
+        cancel,
     )?;
 
     if windowed {
         let _ = sender.send(EncodingUpdate::Phase(
             "Validating clipped output metadata".to_owned(),
         ));
-        validate_clipped_output(
+        media::validate_clipped_output(
             &job.output_path,
             expected_duration.ok_or_else(|| {
                 format!(
@@ -532,6 +638,7 @@ fn encode_job(
                     job.file_name
                 )
             })?,
+            cancel,
         )?;
     }
 
@@ -541,7 +648,7 @@ fn encode_job(
         encoded_seconds: expected_duration.unwrap_or_default(),
         duration_seconds: expected_duration,
     });
-    let _ = kind;
+    cancel.check().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -613,14 +720,17 @@ fn run_monitored_command(
     file_index: usize,
     total_files: usize,
     sender: &mpsc::Sender<EncodingUpdate>,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let mut child = command.spawn().map_err(|error| {
+    cancel.check().map_err(|error| error.to_string())?;
+    let mut child = ManagedChild(command.spawn().map_err(|error| {
         format!(
             "Could not start ffmpeg for {}. Ensure FFmpeg is installed and in PATH. ({error})",
             job.file_name
         )
-    })?;
+    })?);
     let stderr = child
+        .0
         .stderr
         .take()
         .ok_or_else(|| "Could not read ffmpeg error output.".to_owned())?;
@@ -660,6 +770,11 @@ fn run_monitored_command(
     };
 
     let status = loop {
+        if cancel.is_cancelled() {
+            drop(child);
+            let _ = stderr_reader.join();
+            return Err("Encoding cancelled.".to_owned());
+        }
         read_new_progress_records(
             progress_path,
             &mut progress_offset,
@@ -673,14 +788,15 @@ fn run_monitored_command(
             )
         })?;
         match child
+            .0
             .try_wait()
             .map_err(|error| format!("Could not monitor ffmpeg for {}: {error}", job.file_name))?
         {
             Some(status) => break status,
             None => {
                 if last_progress_at.get().elapsed() >= FFMPEG_STALL_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
                     let detail = stderr_reader.join().unwrap_or_default();
                     let detail = detail.trim();
                     return Err(if detail.is_empty() {
@@ -773,7 +889,7 @@ fn target_size_bytes(megabytes: f64) -> Result<u64, String> {
 }
 
 fn build_target_size_plan(
-    input_path: &Path,
+    audio_streams: &[AudioStreamInfo],
     ffmpeg_args: &[String],
     target_bytes: u64,
     duration_seconds: f64,
@@ -782,8 +898,7 @@ fn build_target_size_plan(
         return Err("Target-size mode needs a usable source duration.".to_owned());
     }
 
-    let audio_streams = probe_audio_streams(input_path).unwrap_or_default();
-    let audio_bitrate = estimated_output_audio_bitrate(&audio_streams, ffmpeg_args);
+    let audio_bitrate = estimated_output_audio_bitrate(audio_streams, ffmpeg_args);
     let video_bitrate =
         calculate_target_video_bitrate(target_bytes, duration_seconds, audio_bitrate)?;
     let encoder = last_argument_value(ffmpeg_args, "-c:v").unwrap_or_default();
@@ -921,14 +1036,6 @@ fn parse_ffmpeg_bitrate(value: &str) -> Option<u64> {
     (bitrate.is_finite() && bitrate > 0.0).then_some(bitrate.round() as u64)
 }
 
-fn argument_values<'a>(arguments: &'a [String], option: &str) -> Vec<&'a str> {
-    arguments
-        .windows(2)
-        .filter(|pair| pair[0] == option)
-        .map(|pair| pair[1].as_str())
-        .collect()
-}
-
 fn normalize_two_pass_stream_mapping(arguments: &mut Vec<String>) -> bool {
     let maps = argument_values(arguments, "-map")
         .into_iter()
@@ -980,14 +1087,6 @@ fn retain_video_only_mapping(arguments: &mut Vec<String>) {
     }
 }
 
-fn last_argument_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
-    arguments
-        .windows(2)
-        .rev()
-        .find(|pair| pair[0] == option)
-        .map(|pair| pair[1].as_str())
-}
-
 fn strip_video_rate_control_arguments(arguments: &mut Vec<String>) {
     for option in [
         "-crf",
@@ -1003,21 +1102,6 @@ fn strip_video_rate_control_arguments(arguments: &mut Vec<String>) {
         "-passlogfile",
     ] {
         strip_argument(arguments, option);
-    }
-}
-
-fn strip_argument(arguments: &mut Vec<String>, option: &str) {
-    let mut index = 0;
-    while index < arguments.len() {
-        let matches = arguments[index] == option
-            || arguments[index]
-                .strip_prefix(option)
-                .is_some_and(|suffix| suffix.starts_with(':'));
-        if matches {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        } else {
-            index += 1;
-        }
     }
 }
 
@@ -1039,286 +1123,67 @@ fn null_output_path() -> &'static str {
     "/dev/null"
 }
 
-#[derive(Default)]
-struct ProgressProbe {
-    duration_seconds: Option<f64>,
-    total_frames: Option<u64>,
-    frame_rate: Option<f64>,
-}
-
-fn probe_progress_info(path: &Path) -> Result<ProgressProbe, String> {
-    let mut command = ffprobe_command();
-    command
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,duration,nb_frames,avg_frame_rate,r_frame_rate:stream_tags",
-            "-of",
-            "json",
-        ])
-        .arg(path);
-    let output = output_with_timeout(&mut command, Duration::from_secs(60))
-        .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!(
-            "ffprobe could not inspect {}: {detail}",
-            path.display()
-        ));
-    }
-    parse_progress_probe(&output.stdout)
-        .ok_or_else(|| format!("ffprobe returned invalid metadata for {}.", path.display()))
-}
-
-fn validate_clipped_output(path: &Path, expected_duration: f64) -> Result<(), String> {
-    const DURATION_TOLERANCE_SECONDS: f64 = 1.0;
-
-    let mut command = ffprobe_command();
-    command
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration,size,bit_rate:stream=codec_type,duration:stream_tags",
-            "-of",
-            "json",
-        ])
-        .arg(path);
-    let output = output_with_timeout(&mut command, Duration::from_secs(60))
-        .map_err(|error| format!("Could not validate {}: {error}", path.display()))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!(
-            "The clip was encoded, but ffprobe could not validate its metadata: {detail}"
-        ));
-    }
-
-    let probe: DurationProbe = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("Could not parse clipped output metadata: {error}"))?;
-    let format = probe
-        .format
-        .as_ref()
-        .ok_or_else(|| "The clipped output does not contain format metadata.".to_owned())?;
-    let container_duration = format
-        .duration
-        .as_deref()
-        .and_then(parse_duration_value)
-        .ok_or_else(|| "The clipped output does not report a usable duration.".to_owned())?;
-    if (container_duration - expected_duration).abs() > DURATION_TOLERANCE_SECONDS {
-        return Err(format!(
-            "The clip streams were encoded, but the container reports {:.3} seconds instead of {:.3}. The output was left in place for inspection.",
-            container_duration, expected_duration
-        ));
-    }
-
-    if let Some(stream_duration) = probe
-        .streams
-        .iter()
-        .filter_map(duration_from_stream)
-        .max_by(f64::total_cmp)
-        && stream_duration > expected_duration + DURATION_TOLERANCE_SECONDS
-    {
-        return Err(format!(
-            "An output stream reports {:.3} seconds for a {:.3}-second clip. The output was left in place for inspection.",
-            stream_duration, expected_duration
-        ));
-    }
-
-    Ok(())
-}
-
 fn sanitize_container_subtitles(
     arguments: &mut Vec<String>,
-    input_path: &Path,
+    subtitles: &[SubtitleStreamInfo],
     container: OutputContainer,
 ) {
-    if container == OutputContainer::Mkv {
+    if arguments.iter().any(|argument| argument == "-sn") {
         return;
     }
-
-    let default_codec = container.default_subtitle_codec();
-    let mut index = 0;
-    while index < arguments.len() {
-        if arguments[index] == "-c:s" || arguments[index].starts_with("-c:s:") {
-            if let Some(val) = arguments.get_mut(index + 1)
-                && val == "copy"
-            {
-                *val = default_codec.to_owned();
-            }
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-
-    // Drop bitmap subtitle streams (e.g. PGS, VOBSUB) that cannot be packaged into MP4 or WebM
-    if let Ok(subtitles) = probe_subtitle_streams(input_path) {
-        for sub in subtitles {
-            if sub.is_bitmap() {
-                arguments.push("-map".to_owned());
-                arguments.push(format!("-0:{}?", sub.index));
+    if container != OutputContainer::Mkv {
+        // Text codecs must match the muxer, including scoped preset overrides.
+        let default_codec = container.default_subtitle_codec();
+        for index in 0..arguments.len().saturating_sub(1) {
+            if arguments[index] == "-c:s" || arguments[index].starts_with("-c:s:") {
+                arguments[index + 1] = default_codec.to_owned();
             }
         }
-    }
-}
-
-#[derive(Deserialize)]
-struct DurationProbe {
-    #[serde(default)]
-    format: Option<DurationProbeFormat>,
-    #[serde(default)]
-    streams: Vec<DurationProbeStream>,
-}
-
-#[derive(Deserialize)]
-struct DurationProbeFormat {
-    duration: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DurationProbeStream {
-    codec_type: Option<String>,
-    duration: Option<String>,
-    nb_frames: Option<String>,
-    avg_frame_rate: Option<String>,
-    r_frame_rate: Option<String>,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
-}
-
-#[cfg(test)]
-fn parse_duration_probe(json: &[u8]) -> Option<f64> {
-    parse_progress_probe(json)?.duration_seconds
-}
-
-fn parse_progress_probe(json: &[u8]) -> Option<ProgressProbe> {
-    let probe: DurationProbe = serde_json::from_slice(json).ok()?;
-    let duration_seconds = probe
-        .format
-        .as_ref()
-        .and_then(|format| format.duration.as_deref())
-        .and_then(parse_duration_value)
-        .or_else(|| {
-            probe
-                .streams
-                .iter()
-                .filter(|stream| stream.codec_type.as_deref() == Some("video"))
-                .filter_map(duration_from_stream)
-                .next()
-        })
-        .or_else(|| {
-            probe
-                .streams
-                .iter()
-                .filter_map(duration_from_stream)
-                .max_by(f64::total_cmp)
-        });
-    let video_stream = probe
-        .streams
-        .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("video"));
-    let frame_rate = video_stream.and_then(frame_rate_from_stream);
-    let total_frames = video_stream.and_then(|stream| {
-        stream
-            .nb_frames
-            .as_deref()
-            .and_then(parse_positive_integer)
-            .or_else(|| statistic_frame_count(stream))
-            .or_else(|| {
-                duration_seconds
-                    .zip(frame_rate)
-                    .and_then(|(duration, rate)| {
-                        let frames = (duration * rate).round();
-                        (frames.is_finite() && frames > 0.0).then_some(frames as u64)
-                    })
-            })
-    });
-
-    Some(ProgressProbe {
-        duration_seconds,
-        total_frames,
-        frame_rate,
-    })
-}
-
-fn duration_from_stream(stream: &DurationProbeStream) -> Option<f64> {
-    stream
-        .duration
-        .as_deref()
-        .and_then(parse_duration_value)
-        .or_else(|| {
-            stream.tags.iter().find_map(|(key, value)| {
-                (key.eq_ignore_ascii_case("DURATION")
-                    || key.to_ascii_uppercase().starts_with("DURATION-"))
-                .then(|| parse_duration_value(value))
-                .flatten()
-            })
-        })
-}
-
-fn parse_duration_value(value: &str) -> Option<f64> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|duration| duration.is_finite() && *duration > 0.0)
-        .or_else(|| {
-            parse_timecode(value).filter(|duration| duration.is_finite() && *duration > 0.0)
-        })
-}
-
-fn frame_rate_from_stream(stream: &DurationProbeStream) -> Option<f64> {
-    stream
-        .avg_frame_rate
-        .as_deref()
-        .and_then(parse_frame_rate)
-        .or_else(|| stream.r_frame_rate.as_deref().and_then(parse_frame_rate))
-}
-
-fn parse_frame_rate(value: &str) -> Option<f64> {
-    let rate = if let Some((numerator, denominator)) = value.split_once('/') {
-        let numerator = numerator.parse::<f64>().ok()?;
-        let denominator = denominator.parse::<f64>().ok()?;
-        (denominator != 0.0).then_some(numerator / denominator)?
+        if !arguments.iter().any(|argument| argument == "-c:s") {
+            arguments.extend(["-c:s".to_owned(), default_codec.to_owned()]);
+        }
+        for sub in subtitles.iter().filter(|sub| sub.is_bitmap()) {
+            if !arguments.iter().any(|argument| argument == "-map") {
+                arguments.extend(["-map".to_owned(), "0".to_owned()]);
+            }
+            arguments.extend(["-map".to_owned(), format!("-0:{}?", sub.index)]);
+        }
     } else {
-        value.parse::<f64>().ok()?
-    };
-    (rate.is_finite() && rate > 0.0).then_some(rate)
-}
-
-fn statistic_frame_count(stream: &DurationProbeStream) -> Option<u64> {
-    stream.tags.iter().find_map(|(key, value)| {
-        (key.eq_ignore_ascii_case("NUMBER_OF_FRAMES")
-            || key.to_ascii_uppercase().starts_with("NUMBER_OF_FRAMES-"))
-        .then(|| parse_positive_integer(value))
-        .flatten()
-    })
-}
-
-fn parse_positive_integer(value: &str) -> Option<u64> {
-    value.parse::<u64>().ok().filter(|value| *value > 0)
+        // Matroska can retain bitmap tracks, but FFmpeg cannot transcode them to text.
+        // Determine their output subtitle ordinal after positive/negative mappings.
+        let maps = argument_values(arguments, "-map");
+        let mut selected: Vec<usize> = Vec::new();
+        for map in maps {
+            let map = map.trim_end_matches('?');
+            let (negative, selector) = map
+                .strip_prefix('-')
+                .map_or((false, map), |value| (true, value));
+            let matches: Vec<usize> = subtitles
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, stream)| {
+                    let matched = matches!(selector, "0" | "0:s")
+                        || selector == format!("0:{}", stream.index)
+                        || selector == format!("0:s:{ordinal}");
+                    matched.then_some(ordinal)
+                })
+                .collect();
+            if negative {
+                selected.retain(|ordinal| !matches.contains(ordinal));
+            } else {
+                selected.extend(matches);
+            }
+        }
+        for (output_index, source_index) in selected.into_iter().enumerate() {
+            if subtitles[source_index].is_bitmap() {
+                arguments.extend([format!("-c:s:{output_index}"), "copy".to_owned()]);
+            }
+        }
+    }
 }
 
 fn ffmpeg_command() -> Command {
     command_without_window("ffmpeg")
-}
-
-fn ffprobe_command() -> Command {
-    command_without_window("ffprobe")
-}
-
-fn command_without_window(program: &str) -> Command {
-    let mut command = Command::new(program);
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    command
 }
 
 fn batch_output_path(output_directory: &Path, input_path: &Path, extension: &str) -> PathBuf {
@@ -1534,28 +1399,15 @@ fn read_new_progress_records(
     Ok(())
 }
 
-fn parse_timecode(value: &str) -> Option<f64> {
-    let mut parts = value.split(':').rev();
-    let seconds = parts.next()?.parse::<f64>().ok()?;
-    let minutes = parts.next()?.parse::<f64>().ok()?;
-    let hours = parts
-        .next()
-        .map(|part| part.parse::<f64>().ok())
-        .flatten()
-        .unwrap_or(0.0);
-    Some(hours * 3_600.0 + minutes * 60.0 + seconds)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        EncodeJob, EncodingKind, ProgressFile, apply_output_metadata_policy, batch_output_path,
+        EncodeJob, EncodingOptions, ProgressFile, apply_output_metadata_policy, batch_output_path,
         calculate_target_video_bitrate, command_without_window, effective_clip_window, encode_job,
         estimated_output_audio_bitrate, last_argument_value, normalize_two_pass_stream_mapping,
-        parse_duration_probe, parse_progress_fps, parse_progress_frame, parse_progress_probe,
-        parse_progress_seconds, preview_output_path, progress_position, read_new_progress_records,
-        retain_video_only_mapping, sanitize_container_subtitles,
-        strip_video_rate_control_arguments,
+        parse_progress_fps, parse_progress_frame, parse_progress_seconds, preview_output_path,
+        progress_position, read_new_progress_records, retain_video_only_mapping,
+        sanitize_container_subtitles, strip_video_rate_control_arguments,
     };
     use crate::model::{AudioStreamInfo, OutputContainer};
     use std::fs::{self, OpenOptions};
@@ -1770,9 +1622,12 @@ mod tests {
 
         encode_job(
             &job,
-            &arguments,
+            &EncodingOptions {
+                arguments,
+                ..Default::default()
+            },
             Some(500_000),
-            EncodingKind::Batch,
+            &crate::process::CancellationToken::default(),
             0,
             1,
             &sender,
@@ -1821,7 +1676,12 @@ mod tests {
                 "tags": {"DURATION-eng": "00:23:55.017000000"}
             }]
         }"#;
-        assert_eq!(parse_duration_probe(probe), Some(1_435.017));
+        assert_eq!(
+            crate::media::parse_inspection_fixture(probe)
+                .info
+                .duration_seconds,
+            Some(1_435.017)
+        );
     }
 
     #[test]
@@ -1835,9 +1695,9 @@ mod tests {
                 "tags": {"NUMBER_OF_FRAMES": "34406"}
             }]
         }"#;
-        let progress = parse_progress_probe(probe).expect("progress probe");
+        let progress = crate::media::parse_inspection_fixture(probe);
         assert_eq!(progress.total_frames, Some(34_406));
-        assert!((progress.frame_rate.expect("frame rate") - 23.976).abs() < 0.001);
+        assert!((progress.info.video_frame_rate.expect("frame rate") - 23.976).abs() < 0.001);
 
         let (file_progress, encoded_seconds) =
             progress_position("frame=17203", Some(1_435.017), Some(34_406))
@@ -1988,7 +1848,336 @@ mod tests {
             "-c:s".to_owned(),
             "copy".to_owned(),
         ];
-        sanitize_container_subtitles(&mut arguments, Path::new("test.mkv"), OutputContainer::Mp4);
+        sanitize_container_subtitles(&mut arguments, &[], OutputContainer::Mp4);
         assert_eq!(arguments, vec!["-c:v", "libx264", "-c:s", "mov_text"]);
+    }
+}
+
+impl Drop for EncodingController {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::media::parse_inspection_fixture;
+    use crate::test_support::TestDirectory;
+
+    fn streams() -> MediaInspection {
+        parse_inspection_fixture(br#"{"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"tags":{"language":"fra"}},
+            {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng"}},
+            {"index":5,"codec_type":"audio","codec_name":"aac","channels":2,"tags":{"language":"eng"}},
+            {"index":6,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}
+        ]}"#)
+    }
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn maps_audio_language_and_subtitles_to_each_inputs_indexes() {
+        let actual = streams();
+        let mut audio = actual.info.audio_streams.clone();
+        audio.reverse();
+        let mut subtitles = actual.info.subtitle_streams.clone();
+        subtitles[0].index = 3;
+        subtitles[1].index = 4;
+        let options = EncodingOptions {
+            arguments: args(&[
+                "-map", "0", "-map", "-0:a", "-map", "0:a:0?", "-map", "-0:s", "-map", "0:4?",
+            ]),
+            audio_reference: Some(audio),
+            subtitle_reference: Some(subtitles),
+            ..Default::default()
+        };
+        let resolved = options.resolve(&actual).unwrap();
+        assert_eq!(
+            argument_values(&resolved, "-map"),
+            vec!["0", "-0:a", "0:a:1", "-0:s", "0:6"]
+        );
+        let mut missing = actual;
+        missing.info.subtitle_streams.pop();
+        assert!(
+            options.resolve(&missing).is_err(),
+            "never silently map an unrelated or missing track"
+        );
+    }
+
+    #[test]
+    fn resolves_duplicate_subtitles_once_each() {
+        let mut actual = streams();
+        let text = actual.info.subtitle_streams[1].clone();
+        actual.info.subtitle_streams = vec![text.clone(), SubtitleStreamInfo { index: 9, ..text }];
+        let reference = vec![
+            SubtitleStreamInfo {
+                index: 3,
+                ..actual.info.subtitle_streams[0].clone()
+            },
+            SubtitleStreamInfo {
+                index: 4,
+                ..actual.info.subtitle_streams[1].clone()
+            },
+        ];
+        let options = EncodingOptions {
+            arguments: args(&["-map", "0:3?", "-map", "0:4?"]),
+            subtitle_reference: Some(reference),
+            ..Default::default()
+        };
+        assert_eq!(
+            argument_values(&options.resolve(&actual).unwrap(), "-map"),
+            vec!["0:6", "0:9"]
+        );
+    }
+
+    #[test]
+    fn bitmap_policy_uses_output_ordinal_and_preserves_text_tracks() {
+        let actual = streams();
+        let mut mkv = args(&["-map", "0:6", "-map", "0:2", "-c:s", "webvtt"]);
+        sanitize_container_subtitles(
+            &mut mkv,
+            &actual.info.subtitle_streams,
+            OutputContainer::Mkv,
+        );
+        assert_eq!(last_argument_value(&mkv, "-c:s:1"), Some("copy"));
+        assert_eq!(last_argument_value(&mkv, "-c:s"), Some("webvtt"));
+        for (container, codec) in [
+            (OutputContainer::Mp4, "mov_text"),
+            (OutputContainer::Webm, "webvtt"),
+        ] {
+            let mut arguments = args(&["-map", "0", "-c:s", "subrip", "-c:s:0", "copy"]);
+            sanitize_container_subtitles(&mut arguments, &actual.info.subtitle_streams, container);
+            assert!(argument_values(&arguments, "-map").contains(&"-0:2?"));
+            assert!(!argument_values(&arguments, "-map").contains(&"-0:6?"));
+            assert_eq!(last_argument_value(&arguments, "-c:s"), Some(codec));
+            assert_eq!(last_argument_value(&arguments, "-c:s:0"), Some(codec));
+        }
+    }
+
+    fn run_fixture(command: &mut Command) {
+        let output = command.output().expect("FFmpeg fixture command");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn generate_input(path: &Path, reordered: bool) {
+        let directory = path.parent().unwrap();
+        let english = directory.join("english.srt");
+        let french = directory.join("french.srt");
+        fs::write(&english, "1\n00:00:00,000 --> 00:00:00,900\nEnglish\n").unwrap();
+        fs::write(&french, "1\n00:00:00,000 --> 00:00:00,900\nFrench\n").unwrap();
+        let mut command = ffmpeg_command();
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=1:size=64x64:rate=12",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+            ])
+            .arg("-i")
+            .arg(english)
+            .arg("-i")
+            .arg(french);
+        let maps = if reordered {
+            ["3:s", "2:s", "1:a", "0:v", "1:a"]
+        } else {
+            ["0:v", "1:a", "1:a", "2:s", "3:s"]
+        };
+        for map in maps {
+            command.args(["-map", map]);
+        }
+        command
+            .args([
+                "-metadata:s:a:0",
+                if reordered {
+                    "language=fra"
+                } else {
+                    "language=eng"
+                },
+                "-metadata:s:a:1",
+                if reordered {
+                    "language=eng"
+                } else {
+                    "language=fra"
+                },
+                "-metadata:s:s:0",
+                if reordered {
+                    "language=fra"
+                } else {
+                    "language=eng"
+                },
+                "-metadata:s:s:1",
+                if reordered {
+                    "language=eng"
+                } else {
+                    "language=fra"
+                },
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "32k",
+                "-c:s",
+                "srt",
+                "-t",
+                "1",
+            ])
+            .arg(path);
+        run_fixture(&mut command);
+    }
+
+    #[test]
+    #[ignore = "requires locally installed FFmpeg"]
+    fn encodes_reordered_audio_and_subtitles_without_changing_selected_language() {
+        let directory = TestDirectory::new();
+        let first = directory.path().join("first.mkv");
+        let second = directory.path().join("second.mkv");
+        generate_input(&first, false);
+        generate_input(&second, true);
+        let reference = media::inspect(&first).unwrap();
+        let options = EncodingOptions {
+            arguments: args(&[
+                "-map", "0", "-map", "-0:a", "-map", "0:a:0?", "-map", "-0:s", "-map", "0:3?",
+                "-c:v", "copy", "-c:a", "copy", "-c:s", "copy",
+            ]),
+            audio_reference: Some(reference.info.audio_streams.clone()),
+            subtitle_reference: Some(reference.info.subtitle_streams.clone()),
+            ..Default::default()
+        };
+        for (index, path) in [first, second].into_iter().enumerate() {
+            let output = directory.path().join(format!("encoded-{index}.mkv"));
+            let job = EncodeJob {
+                input_path: path,
+                file_name: "fixture".to_owned(),
+                output_path: output.clone(),
+                container: OutputContainer::Mkv,
+                start_seconds: None,
+                duration_seconds: None,
+                target_duration_seconds: None,
+            };
+            let (sender, _receiver) = mpsc::channel();
+            encode_job(
+                &job,
+                &options,
+                None,
+                &CancellationToken::default(),
+                index,
+                2,
+                &sender,
+            )
+            .unwrap();
+            let inspection = media::inspect(&output).unwrap();
+            assert_eq!(inspection.info.audio_streams.len(), 1);
+            assert_eq!(
+                inspection.info.audio_streams[0].language.as_deref(),
+                Some("eng")
+            );
+            assert_eq!(inspection.info.subtitle_streams.len(), 1);
+            assert_eq!(
+                inspection.info.subtitle_streams[0].language.as_deref(),
+                Some("eng")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires locally installed FFmpeg"]
+    fn cancel_stops_running_ffmpeg_and_does_not_start_next_batch_file() {
+        let directory = TestDirectory::new();
+        let first = directory.path().join("first.mkv");
+        let second = directory.path().join("second.mkv");
+        generate_input(&first, false);
+        fs::copy(&first, &second).unwrap();
+        let output = directory.path().join("out");
+        let files = [first, second]
+            .into_iter()
+            .map(|path| VideoFile {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                path,
+                size_bytes: 0,
+                selected_for_batch: true,
+            })
+            .collect();
+        let mut controller = EncodingController::default();
+        controller
+            .start_batch(
+                files,
+                output.clone(),
+                OutputContainer::Mkv,
+                EncodingOptions {
+                    // A real-time additional input makes the active child long-lived.
+                    arguments: args(&[
+                        "-re",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=duration=30:size=64x64:rate=12",
+                        "-map",
+                        "1:v",
+                        "-c:v",
+                        "mpeg4",
+                    ]),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut progressed = false;
+        while Instant::now() < deadline {
+            if let Some(message) = controller.poll() {
+                panic!("encode ended before cancellation: {message}");
+            }
+            if controller
+                .progress()
+                .is_some_and(|progress| progress.encoded_seconds > 0.0)
+            {
+                progressed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let started = Instant::now();
+        controller.cancel();
+        let message = loop {
+            if let Some(message) = controller.poll() {
+                break message;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "cancellation timed out"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            progressed,
+            "FFmpeg must produce progress before cancellation"
+        );
+        assert!(message.starts_with("Encoding cancelled."), "{message}");
+        assert!(!controller.is_running());
+        assert!(!output.join("second.mkv").exists());
+        drop(controller); // Joining the worker ensures the child has been reaped.
+        // Windows refuses this exclusive write if the child still owns the output.
+        let file = output.join("first.mkv");
+        assert!(file.exists());
+        fs::remove_file(file).unwrap();
     }
 }

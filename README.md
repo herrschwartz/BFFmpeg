@@ -1,5 +1,47 @@
 A Batch encoder using FFmpeg
 
+## Media inspection and track selection
+
+The Files, Scale, Audio, Subtitles, and encoding workflows share the `media`
+module. Inspection results are reused across tabs and encoding jobs; a change
+to a source file's size or modification time invalidates its cached result.
+Background inspection continues to update application state when you switch tabs.
+Folder reads also run in the background, and the file list renders only visible
+rows. Opening another folder cancels the old scan and discards its pending results.
+Packet sampling for missing audio bitrates is requested separately by file details
+and target-size encoding, so basic tab scans do not wait for it.
+
+Batch audio selections follow matching codec, language, and channel count.
+Subtitle selections follow matching codec, language, and title. Each input's
+stream indexes are resolved separately, so track order can differ between files.
+Encoding requires completed, successful inspections when custom track selection
+is enabled. Missing matching tracks produce an error instead of silently selecting
+an unrelated stream. Tracks with identical identifying metadata are matched in
+their source order.
+
+Bitmap subtitles are retained as copies in MKV. They are omitted from MP4 and
+WebM, whose text subtitles use `mov_text` and `webvtt`, respectively.
+
+## Cancelling an encode
+
+Use **Cancel encoding** in the progress overlay to stop a preview or batch.
+Cancellation terminates the current FFmpeg or FFprobe process and skips the
+remaining batch jobs. Completed outputs are kept. An unfinished output from the
+cancelled job may remain and should be removed before retrying if it is unwanted.
+Closing the application also cancels the active encoding worker and waits for
+its child process to exit.
+
+## Code organization
+
+- `media.rs`: shared metadata inspection and caching.
+- `scan.rs`: cancellable workers, bounded progress updates, and completion handling.
+- `library.rs`: supported extensions and directory enumeration.
+- `arguments.rs`: FFmpeg option lookup and editing; managed options use the last
+  value and replace duplicates while preserving ordered stream mappings.
+- `media_values.rs`: shared time, frame-rate, bitrate, and file-size helpers.
+- `controllers/` and `views/`: feature decisions and rendering. Scan results are
+  borrowed separately from editable settings instead of cloned for each frame.
+
 ## Building BFFmpeg
 
 ### Requirements
@@ -123,6 +165,15 @@ Run the automated test suite with:
 ```bash
 cargo test
 ```
+
+With FFmpeg installed, run the encoding integration tests explicitly:
+
+```bash
+cargo test controllers::encoding -- --ignored
+```
+
+These generate temporary media to verify track mapping, cancellation, progress,
+and target-size encoding. The target-size test also requires SVT-AV1 support.
 
 Check the project without producing a complete executable:
 

@@ -1,4 +1,5 @@
 use crate::controllers::video::{VideoController, format_clip_time};
+use crate::media_values::{format_frame_rate, frame_rates_match};
 use crate::model::AppModel;
 use eframe::egui::{self, RichText};
 
@@ -241,12 +242,4 @@ fn common_frame_rate_label(frame_rate: f64) -> String {
         .find(|(candidate, _)| frame_rates_match(frame_rate, *candidate))
         .map(|(_, label)| (*label).to_owned())
         .unwrap_or_else(|| format_frame_rate(frame_rate))
-}
-
-fn format_frame_rate(frame_rate: f64) -> String {
-    format!("{frame_rate:.3} FPS")
-}
-
-fn frame_rates_match(first: f64, second: f64) -> bool {
-    (first - second).abs() < 0.001
 }

@@ -1,4 +1,5 @@
 use crate::controller::{AppController, parse_advanced_ffmpeg_args};
+use crate::media_values::format_media_time;
 use crate::model::Profile;
 use crate::views;
 use eframe::egui::{self, Color32, RichText};
@@ -66,7 +67,9 @@ impl EncoderApp {
         Ok(arguments)
     }
 
-    fn current_command_arguments(&self) -> Result<Vec<String>, String> {
+    fn current_command_arguments(
+        &self,
+    ) -> Result<crate::controllers::encoding::EncodingOptions, String> {
         let profile = self
             .controller
             .selected_profile()
@@ -77,15 +80,27 @@ impl EncoderApp {
             .as_ref()
             .map(|model| model.output_container)
             .unwrap_or(crate::model::OutputContainer::Mkv);
-        Ok(effective_command_arguments(
+        let audio_reference = self.controller.audio.mapping_reference()?;
+        let subtitle_reference = self.controller.subtitles.mapping_reference()?;
+        let arguments = effective_command_arguments(
             profile,
             container,
             &self.controller.video,
             &self.controller.scale,
             &self.controller.audio,
             &self.controller.subtitles,
-            &self.advanced_parameters,
-        ))
+            &[],
+        );
+        Ok(crate::controllers::encoding::EncodingOptions {
+            arguments,
+            audio_reference,
+            subtitle_reference,
+            advanced_arguments: self
+                .advanced_parameters
+                .iter()
+                .flat_map(|parameter| parameter.arguments.iter().cloned())
+                .collect(),
+        })
     }
 
     fn output_settings(&self) -> Result<(PathBuf, crate::model::OutputContainer), String> {
@@ -160,6 +175,7 @@ impl EncoderApp {
             return;
         };
 
+        let cancelling = self.controller.encoding.is_cancelling();
         let screen = context.content_rect();
         egui::Area::new(egui::Id::new("encoding_progress_overlay"))
             .order(egui::Order::Foreground)
@@ -226,6 +242,19 @@ impl EncoderApp {
                                 .desired_width(450.0),
                         );
                         ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                !cancelling,
+                                egui::Button::new(if cancelling {
+                                    "Cancelling…"
+                                } else {
+                                    "Cancel encoding"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.controller.encoding.cancel();
+                        }
                         ui.label(
                             RichText::new(
                                 "Encoding is running. Controls are temporarily disabled.",
@@ -377,12 +406,19 @@ impl EncoderApp {
 
 impl eframe::App for EncoderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.controller.poll_background_tasks();
         if let Some(status_message) = self.controller.encoding.poll() {
             self.controller.status_message = status_message;
         }
         let encoding_is_running = self.controller.encoding.is_running();
         if encoding_is_running {
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        if self.controller.is_inspecting() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         egui::Panel::top("app_header").show(ui, |ui| {
@@ -724,12 +760,4 @@ fn effective_command_arguments(
         arguments.extend(parameter.arguments.iter().cloned());
     }
     arguments
-}
-
-fn format_media_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.0).round() as u64;
-    let hours = seconds / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    let seconds = seconds % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
 }

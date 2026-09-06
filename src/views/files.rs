@@ -1,8 +1,8 @@
 use crate::controllers::files::FilesController;
+use crate::media_values::{format_bitrate, format_duration, format_file_size, format_frame_rate};
 use crate::model::{AppModel, OutputContainer, VideoBitrate, VideoDimensions};
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub struct PreviewEncodeRequest {
     pub input_path: PathBuf,
@@ -22,7 +22,6 @@ pub fn show(
     controller: &mut FilesController,
 ) -> FilesViewActions {
     let mut actions = FilesViewActions::default();
-    controller.poll_media_info(model);
 
     ui.heading("Files");
     ui.label(
@@ -96,6 +95,11 @@ pub fn show(
 
     if let Some(error) = &model.folder_scan_error {
         ui.colored_label(egui::Color32::LIGHT_RED, error);
+    }
+
+    if model.folder_loading {
+        ui.spinner();
+        ui.label("Reading folder…");
         return actions;
     }
 
@@ -105,49 +109,80 @@ pub fn show(
     }
 
     let mut newly_selected = None;
-    let row_height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-    let natural_table_height = (model.video_files.len() + 1) as f32 * row_height + 8.0;
-    let table_height = natural_table_height.min(ui.available_height().max(180.0));
+    let row_height = ui.spacing().interact_size.y;
+    let table_height = ((model.video_files.len() + 1) as f32
+        * (row_height + ui.spacing().item_spacing.y))
+        .min(ui.available_height().max(180.0));
     egui::ScrollArea::vertical()
-        .id_salt("video_files")
+        .id_salt(("video_files", &model.current_folder))
         .max_height(table_height)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("video_files_grid")
-                .striped(true)
-                .min_col_width(120.0)
-                .show(ui, |ui| {
-                    ui.strong("File");
-                    ui.strong("Size");
-                    ui.strong("Batch");
-                    ui.end_row();
-
-                    for (index, file) in model.video_files.iter_mut().enumerate() {
-                        if ui
-                            .selectable_label(model.selected_video_index == Some(index), &file.name)
-                            .clicked()
-                        {
-                            newly_selected = Some(index);
+        .show_rows(ui, row_height, model.video_files.len() + 1, |ui, rows| {
+            let name_width =
+                (ui.available_width() - 160.0 - 2.0 * ui.spacing().item_spacing.x).max(40.0);
+            for row in rows {
+                if row > 0 && row % 2 == 0 {
+                    let rect = egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        egui::vec2(ui.available_width(), row_height),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+                }
+                ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        if row == 0 {
+                            ui.add_sized(
+                                [name_width, row_height],
+                                egui::Label::new(RichText::new("File").strong()),
+                            );
+                            ui.add_sized(
+                                [100.0, row_height],
+                                egui::Label::new(RichText::new("Size").strong()),
+                            );
+                            ui.add_sized(
+                                [60.0, row_height],
+                                egui::Label::new(RichText::new("Batch").strong()),
+                            );
+                        } else {
+                            let index = row - 1;
+                            let file = &mut model.video_files[index];
+                            if ui
+                                .add_sized(
+                                    [name_width, row_height],
+                                    egui::Button::selectable(
+                                        model.selected_video_index == Some(index),
+                                        &file.name,
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&file.name)
+                                .clicked()
+                            {
+                                newly_selected = Some(index);
+                            }
+                            ui.add_sized(
+                                [100.0, row_height],
+                                egui::Label::new(format_file_size(file.size_bytes)).truncate(),
+                            );
+                            if ui
+                                .add_sized(
+                                    [60.0, row_height],
+                                    egui::Checkbox::without_text(&mut file.selected_for_batch),
+                                )
+                                .on_hover_text("Include this file in the batch encode")
+                                .changed()
+                            {
+                                actions.batch_selection_changed = true;
+                            }
                         }
-                        ui.label(format_file_size(file.size_bytes));
-                        if ui
-                            .checkbox(&mut file.selected_for_batch, "")
-                            .on_hover_text("Include this file in the batch encode")
-                            .changed()
-                        {
-                            actions.batch_selection_changed = true;
-                        }
-                        ui.end_row();
-                    }
+                    });
                 });
+            }
         });
 
     if let Some(index) = newly_selected {
         controller.select_video_file(model, index);
-    }
-
-    if model.media_info_loading {
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
 
     actions.preview_encode_request = show_selected_file_details(ui, model);
@@ -155,12 +190,8 @@ pub fn show(
 }
 
 fn show_selected_file_details(ui: &mut egui::Ui, model: &AppModel) -> Option<PreviewEncodeRequest> {
-    let Some(index) = model.selected_video_index else {
-        return None;
-    };
-    let Some(file) = model.video_files.get(index) else {
-        return None;
-    };
+    let index = model.selected_video_index?;
+    let file = model.video_files.get(index)?;
 
     let mut preview_request = None;
     ui.add_space(16.0);
@@ -192,8 +223,7 @@ fn show_selected_file_details(ui: &mut egui::Ui, model: &AppModel) -> Option<Pre
         info_row(
             ui,
             "Frame rate",
-            info.video_frame_rate
-                .map(|frame_rate| format!("{frame_rate:.3} FPS")),
+            info.video_frame_rate.map(format_frame_rate),
         );
         info_row(ui, "Video codec", info.video_codec.clone());
         info_row(ui, "Dynamic range", info.dynamic_range.clone());
@@ -262,27 +292,6 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: Option<String>) {
     });
 }
 
-fn format_duration(seconds: f64) -> String {
-    let total_seconds = seconds.round().max(0.0) as u64;
-    let hours = total_seconds / 3_600;
-    let minutes = (total_seconds % 3_600) / 60;
-    let seconds = total_seconds % 60;
-
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
-}
-
-fn format_bitrate(bits_per_second: u64) -> String {
-    if bits_per_second >= 1_000_000 {
-        format!("{:.2} Mbps", bits_per_second as f64 / 1_000_000.0)
-    } else {
-        format!("{:.0} kbps", bits_per_second as f64 / 1_000.0)
-    }
-}
-
 fn format_video_bitrate(bitrate: &VideoBitrate) -> String {
     let bitrate_label = format_bitrate(bitrate.bits_per_second);
     if bitrate.is_estimated {
@@ -296,19 +305,38 @@ fn format_video_dimensions(dimensions: VideoDimensions) -> String {
     format!("{} × {}", dimensions.width, dimensions.height)
 }
 
-fn format_file_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-
-    if unit == 0 {
-        format!("{bytes} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn large_folder_renders_only_a_viewport_of_rows() {
+        let mut model = crate::test_support::model();
+        model.video_files = (0..50_000)
+            .map(|index| crate::model::VideoFile {
+                name: format!("Video {index:05}.mkv"),
+                path: format!("{index}.mkv").into(),
+                size_bytes: 1024,
+                selected_for_batch: true,
+            })
+            .collect();
+        let mut controller = FilesController::default();
+        let context = egui::Context::default();
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, &mut model, &mut controller);
+            },
+        );
+        assert!(!output.shapes.is_empty());
+        assert!(
+            output.shapes.len() < 1000,
+            "offscreen rows must not generate rendering work"
+        );
     }
 }

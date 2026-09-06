@@ -1,7 +1,7 @@
-use crate::controllers::files::probe_video_dimensions;
+use crate::media::inspect_cancellable;
+
 use crate::model::{AppModel, VideoDimensions, VideoFile};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
+use crate::scan::{ScanState, ScanWorker};
 
 const ASPECT_RATIO_TOLERANCE: f64 = 0.01;
 const COMMON_RATIOS: [(&str, f64); 4] = [
@@ -16,15 +16,10 @@ pub struct ScaleController {
     pub scale_percentage: u16,
     selected_resolution: Option<ScaleResolution>,
     scan_state: ScaleScanState,
-    scan_receiver: Option<Receiver<ScaleScanUpdate>>,
+    scan_receiver: Option<ScanWorker<ScaleScanResult>>,
 }
 
-#[derive(Clone)]
-pub enum ScaleScanState {
-    Idle,
-    Scanning { scanned: usize, total: usize },
-    Complete(ScaleScanResult),
-}
+pub type ScaleScanState = ScanState<ScaleScanResult>;
 
 #[derive(Clone)]
 pub struct ScaleScanResult {
@@ -52,11 +47,6 @@ pub struct ScaleResolution {
     pub height: u32,
 }
 
-enum ScaleScanUpdate {
-    Progress { scanned: usize, total: usize },
-    Complete(ScaleScanResult),
-}
-
 impl Default for ScaleController {
     fn default() -> Self {
         Self {
@@ -70,6 +60,10 @@ impl Default for ScaleController {
 }
 
 impl ScaleController {
+    pub fn is_scanning(&self) -> bool {
+        self.scan_receiver.is_some()
+    }
+
     pub fn update_retain_current_resolution(&mut self, model: &AppModel) {
         if self.retain_current_resolution {
             self.scan_receiver = None;
@@ -85,55 +79,21 @@ impl ScaleController {
         self.scan_state = ScaleScanState::Idle;
         self.selected_resolution = None;
 
-        if !self.retain_current_resolution {
+        if !self.retain_current_resolution && !model.folder_loading {
             self.start_scale_scan(&model.video_files);
         }
     }
 
     pub fn poll_scan(&mut self) {
-        loop {
-            let update = match &self.scan_receiver {
-                Some(receiver) => receiver.try_recv(),
-                None => return,
-            };
-
-            match update {
-                Ok(ScaleScanUpdate::Progress { scanned, total }) => {
-                    self.scan_state = ScaleScanState::Scanning { scanned, total };
-                }
-                Ok(ScaleScanUpdate::Complete(result)) => {
-                    self.scan_state = ScaleScanState::Complete(result);
-                    self.scan_receiver = None;
-                    return;
-                }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.scan_state = ScaleScanState::Complete(ScaleScanResult {
-                        total_files: 0,
-                        common_aspect_ratio: None,
-                        files: vec![ScaleFileScan {
-                            file_name: "Scale scan".to_owned(),
-                            dimensions: None,
-                            error: Some("The scale-scan task ended unexpectedly.".to_owned()),
-                        }],
-                    });
-                    self.scan_receiver = None;
-                    return;
-                }
-            }
-        }
-    }
-
-    pub fn scan_state(&self) -> &ScaleScanState {
-        &self.scan_state
+        ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state);
     }
 
     pub fn selected_resolution(&self) -> Option<ScaleResolution> {
         self.selected_resolution
     }
 
-    pub fn selected_resolution_mut(&mut self) -> &mut Option<ScaleResolution> {
-        &mut self.selected_resolution
+    pub fn view_parts(&mut self) -> (&ScaleScanState, &mut Option<ScaleResolution>) {
+        (&self.scan_state, &mut self.selected_resolution)
     }
 
     pub fn apply_ffmpeg_args(&self, mut arguments: Vec<String>) -> Vec<String> {
@@ -158,51 +118,33 @@ impl ScaleController {
     }
 
     fn start_scale_scan(&mut self, video_files: &[VideoFile]) {
-        let files = video_files
-            .iter()
-            .filter(|file| file.selected_for_batch)
-            .cloned()
-            .collect::<Vec<_>>();
-        let total = files.len();
-        let (sender, receiver) = mpsc::channel();
         self.selected_resolution = None;
-        self.scan_receiver = Some(receiver);
-        self.scan_state = ScaleScanState::Scanning { scanned: 0, total };
-
-        thread::spawn(move || {
-            let mut file_scans = Vec::with_capacity(total);
-            for (index, file) in files.iter().enumerate() {
-                let scan = match probe_video_dimensions(&file.path) {
-                    Ok(dimensions) => ScaleFileScan {
-                        file_name: file.name.clone(),
-                        dimensions: Some(dimensions),
-                        error: None,
-                    },
-                    Err(error) => ScaleFileScan {
-                        file_name: file.name.clone(),
-                        dimensions: None,
-                        error: Some(error),
-                    },
-                };
-                file_scans.push(scan);
-
-                if sender
-                    .send(ScaleScanUpdate::Progress {
-                        scanned: index + 1,
-                        total,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-
-            let _ = sender.send(ScaleScanUpdate::Complete(ScaleScanResult {
-                total_files: total,
-                common_aspect_ratio: common_aspect_ratio(&file_scans),
-                files: file_scans,
-            }));
-        });
+        let worker = ScanWorker::start(
+            video_files,
+            |file, cancel| match inspect_cancellable(&file.path, cancel).and_then(|info| {
+                info.info
+                    .video_dimensions
+                    .ok_or_else(|| "No usable video dimensions.".to_owned())
+            }) {
+                Ok(dimensions) => ScaleFileScan {
+                    file_name: file.name.clone(),
+                    dimensions: Some(dimensions),
+                    error: None,
+                },
+                Err(error) => ScaleFileScan {
+                    file_name: file.name.clone(),
+                    dimensions: None,
+                    error: Some(error),
+                },
+            },
+            |files| ScaleScanResult {
+                total_files: files.len(),
+                common_aspect_ratio: common_aspect_ratio(&files),
+                files,
+            },
+        );
+        self.scan_state = worker.initial_state();
+        self.scan_receiver = Some(worker);
     }
 }
 
@@ -229,14 +171,9 @@ impl ScaleResolution {
 }
 
 fn strip_video_filter_arguments(arguments: &mut Vec<String>) {
-    let mut index = 0;
-    while index < arguments.len() {
-        if matches!(arguments[index].as_str(), "-vf" | "-filter:v") {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        } else {
-            index += 1;
-        }
-    }
+    crate::arguments::remove_where(arguments, |argument| {
+        matches!(argument, "-vf" | "-filter:v")
+    });
 }
 
 fn common_aspect_ratio(files: &[ScaleFileScan]) -> Option<CommonAspectRatio> {

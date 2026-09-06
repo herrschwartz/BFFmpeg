@@ -1,21 +1,16 @@
-use crate::controllers::files::probe_audio_streams;
+use crate::media::inspect_cancellable;
+
 use crate::model::{AppModel, AudioStreamInfo, VideoFile};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
+use crate::scan::{ScanState, ScanWorker};
 
 pub struct AudioController {
     pub passthrough_all_audio: bool,
     scan_state: AudioScanState,
     track_settings: Vec<AudioTrackSettings>,
-    scan_receiver: Option<Receiver<AudioScanUpdate>>,
+    scan_receiver: Option<ScanWorker<AudioScanResult>>,
 }
 
-#[derive(Clone)]
-pub enum AudioScanState {
-    Idle,
-    Scanning { scanned: usize, total: usize },
-    Complete(AudioScanResult),
-}
+pub type AudioScanState = ScanState<AudioScanResult>;
 
 #[derive(Clone)]
 pub struct AudioScanResult {
@@ -106,12 +101,7 @@ pub enum AudioChannels {
 }
 
 impl AudioChannels {
-    pub const ALL: [Self; 4] = [
-        Self::Original,
-        Self::Stereo,
-        Self::Surround51,
-        Self::Mono,
-    ];
+    pub const ALL: [Self; 4] = [Self::Original, Self::Stereo, Self::Surround51, Self::Mono];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -151,11 +141,6 @@ impl Default for AudioTrackSettings {
     }
 }
 
-enum AudioScanUpdate {
-    Progress { scanned: usize, total: usize },
-    Complete(AudioScanResult),
-}
-
 impl Default for AudioController {
     fn default() -> Self {
         Self {
@@ -168,6 +153,27 @@ impl Default for AudioController {
 }
 
 impl AudioController {
+    pub fn mapping_reference(&self) -> Result<Option<Vec<AudioStreamInfo>>, String> {
+        if self.passthrough_all_audio {
+            return Ok(None);
+        }
+        match &self.scan_state {
+            AudioScanState::Failed(error) => Err(error.clone()),
+            AudioScanState::Complete(result)
+                if result.total_files > 0 && result.mismatches.is_empty() =>
+            {
+                Ok(Some(result.reference_streams.clone()))
+            }
+            AudioScanState::Complete(_) => {
+                Err("Resolve the audio track mismatches before encoding.".to_owned())
+            }
+            _ => Err("Wait for audio inspection to finish before encoding.".to_owned()),
+        }
+    }
+    pub fn is_scanning(&self) -> bool {
+        self.scan_receiver.is_some()
+    }
+
     pub fn update_passthrough(&mut self, model: &AppModel) {
         if self.passthrough_all_audio {
             self.scan_receiver = None;
@@ -183,54 +189,23 @@ impl AudioController {
         self.scan_state = AudioScanState::Idle;
         self.track_settings.clear();
 
-        if !self.passthrough_all_audio {
+        if !self.passthrough_all_audio && !model.folder_loading {
             self.start_audio_scan(&model.video_files);
         }
     }
 
     pub fn poll_scan(&mut self) {
-        loop {
-            let update = match &self.scan_receiver {
-                Some(receiver) => receiver.try_recv(),
-                None => return,
+        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state) {
+            self.track_settings = if let ScanState::Complete(result) = &self.scan_state {
+                vec![AudioTrackSettings::default(); result.reference_streams.len()]
+            } else {
+                Vec::new()
             };
-
-            match update {
-                Ok(AudioScanUpdate::Progress { scanned, total }) => {
-                    self.scan_state = AudioScanState::Scanning { scanned, total };
-                }
-                Ok(AudioScanUpdate::Complete(result)) => {
-                    self.track_settings =
-                        vec![AudioTrackSettings::default(); result.reference_streams.len()];
-                    self.scan_state = AudioScanState::Complete(result);
-                    self.scan_receiver = None;
-                    return;
-                }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.track_settings.clear();
-                    self.scan_state = AudioScanState::Complete(AudioScanResult {
-                        total_files: 0,
-                        reference_streams: Vec::new(),
-                        mismatches: vec![AudioMismatch {
-                            file_name: "Audio scan".to_owned(),
-                            streams: Vec::new(),
-                            error: Some("The audio-scan task ended unexpectedly.".to_owned()),
-                        }],
-                    });
-                    self.scan_receiver = None;
-                    return;
-                }
-            }
         }
     }
 
-    pub fn scan_state(&self) -> &AudioScanState {
-        &self.scan_state
-    }
-
-    pub fn track_settings_mut(&mut self, index: usize) -> Option<&mut AudioTrackSettings> {
-        self.track_settings.get_mut(index)
+    pub fn view_parts(&mut self) -> (&AudioScanState, &mut [AudioTrackSettings]) {
+        (&self.scan_state, &mut self.track_settings)
     }
 
     pub fn apply_ffmpeg_args(&self, mut arguments: Vec<String>) -> Vec<String> {
@@ -283,83 +258,64 @@ impl AudioController {
     }
 
     fn start_audio_scan(&mut self, video_files: &[VideoFile]) {
-        let files = video_files
-            .iter()
-            .filter(|file| file.selected_for_batch)
-            .cloned()
-            .collect::<Vec<_>>();
-        let total = files.len();
-        let (sender, receiver) = mpsc::channel();
         self.track_settings.clear();
-        self.scan_receiver = Some(receiver);
-        self.scan_state = AudioScanState::Scanning { scanned: 0, total };
-
-        thread::spawn(move || {
-            let mut reference_streams: Option<Vec<AudioStreamInfo>> = None;
-            let mut mismatches = Vec::new();
-
-            for (index, file) in files.iter().enumerate() {
-                match probe_audio_streams(&file.path) {
-                    Ok(streams) => {
-                        if let Some(reference) = &reference_streams {
-                            if !matching_stream_codecs(reference, &streams) {
-                                mismatches.push(AudioMismatch {
-                                    file_name: file.name.clone(),
-                                    streams,
-                                    error: None,
-                                });
+        let worker = ScanWorker::start(
+            video_files,
+            |file, cancel| {
+                (
+                    file.name.clone(),
+                    inspect_cancellable(&file.path, cancel)
+                        .map(|info| info.info.audio_streams.clone()),
+                )
+            },
+            |files| {
+                let total_files = files.len();
+                let mut reference_streams: Option<Vec<AudioStreamInfo>> = None;
+                let mut mismatches = Vec::new();
+                for (file_name, result) in files {
+                    match result {
+                        Ok(streams) => {
+                            if let Some(reference) = &reference_streams {
+                                if !matching_stream_codecs(reference, &streams) {
+                                    mismatches.push(AudioMismatch {
+                                        file_name,
+                                        streams,
+                                        error: None,
+                                    });
+                                }
+                            } else {
+                                reference_streams = Some(streams);
                             }
-                        } else {
-                            reference_streams = Some(streams);
                         }
+                        Err(error) => mismatches.push(AudioMismatch {
+                            file_name,
+                            streams: Vec::new(),
+                            error: Some(error),
+                        }),
                     }
-                    Err(error) => mismatches.push(AudioMismatch {
-                        file_name: file.name.clone(),
-                        streams: Vec::new(),
-                        error: Some(error),
-                    }),
                 }
-
-                if sender
-                    .send(AudioScanUpdate::Progress {
-                        scanned: index + 1,
-                        total,
-                    })
-                    .is_err()
-                {
-                    return;
+                AudioScanResult {
+                    total_files,
+                    reference_streams: reference_streams.unwrap_or_default(),
+                    mismatches,
                 }
-            }
-
-            let _ = sender.send(AudioScanUpdate::Complete(AudioScanResult {
-                total_files: total,
-                reference_streams: reference_streams.unwrap_or_default(),
-                mismatches,
-            }));
-        });
+            },
+        );
+        self.scan_state = worker.initial_state();
+        self.scan_receiver = Some(worker);
     }
 }
 
 fn strip_audio_output_arguments(arguments: &mut Vec<String>) {
-    let mut index = 0;
-    while index < arguments.len() {
-        if arguments[index].starts_with("-c:a")
-            || arguments[index].starts_with("-b:a")
-            || arguments[index].starts_with("-ac")
-        {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        } else {
-            index += 1;
-        }
-    }
+    crate::arguments::remove_where(arguments, |argument| {
+        ["-c:a", "-b:a", "-ac", "-acodec", "-ab"]
+            .iter()
+            .any(|option| crate::arguments::matches_scope(argument, option))
+    });
 }
 
 fn matching_stream_codecs(first: &[AudioStreamInfo], second: &[AudioStreamInfo]) -> bool {
-    first.len() == second.len()
-        && first
-            .iter()
-            .zip(second)
-            .all(|(first, second)| first.codec.eq_ignore_ascii_case(&second.codec))
+    first.len() == second.len() && crate::media::resolve_audio_tracks(first, second).is_ok()
 }
 
 #[cfg(test)]
@@ -474,8 +430,8 @@ mod tests {
         assert_eq!(
             arguments,
             vec![
-                "-map", "-0:a", "-map", "0:a:0?", "-c:a:0", "libopus", "-b:a:0", "128k",
-                "-ac:a:0", "6"
+                "-map", "-0:a", "-map", "0:a:0?", "-c:a:0", "libopus", "-b:a:0", "128k", "-ac:a:0",
+                "6"
             ]
         );
     }

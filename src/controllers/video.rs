@@ -1,3 +1,10 @@
+use crate::arguments::{
+    dictionary_value, set as replace_or_append_argument,
+    set_dictionary_value as replace_or_remove_dictionary_value,
+    set_optional as replace_or_remove_argument, value as argument_value,
+};
+pub use crate::media_values::format_clip_time;
+use crate::media_values::parse_time as parse_clip_time;
 use crate::model::Profile;
 use std::ops::RangeInclusive;
 
@@ -231,45 +238,6 @@ impl VideoController {
     }
 }
 
-pub fn format_clip_time(seconds: f64) -> String {
-    let total_milliseconds = (seconds.max(0.0) * 1_000.0).round() as u64;
-    let hours = total_milliseconds / 3_600_000;
-    let minutes = (total_milliseconds % 3_600_000) / 60_000;
-    let whole_seconds = (total_milliseconds % 60_000) / 1_000;
-    let milliseconds = total_milliseconds % 1_000;
-    if milliseconds == 0 {
-        format!("{hours:02}:{minutes:02}:{whole_seconds:02}")
-    } else {
-        format!("{hours:02}:{minutes:02}:{whole_seconds:02}.{milliseconds:03}")
-    }
-}
-
-fn parse_clip_time(value: &str) -> Option<f64> {
-    let parts = value.trim().split(':').collect::<Vec<_>>();
-    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|part| part.is_empty()) {
-        return None;
-    }
-    let numbers = parts
-        .iter()
-        .map(|part| part.parse::<f64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if numbers
-        .iter()
-        .any(|number| !number.is_finite() || *number < 0.0)
-    {
-        return None;
-    }
-    let seconds = match numbers.as_slice() {
-        [seconds] => *seconds,
-        [minutes, seconds] if *seconds < 60.0 => minutes * 60.0 + seconds,
-        [hours, minutes, seconds] if *minutes < 60.0 && *seconds < 60.0 => {
-            hours * 3_600.0 + minutes * 60.0 + seconds
-        }
-        _ => return None,
-    };
-    seconds.is_finite().then_some(seconds)
-}
-
 impl VideoSettings {
     fn from_profile(profile: &Profile) -> Option<Self> {
         let encoder = match argument_value(&profile.ffmpeg_args, "-c:v")? {
@@ -288,7 +256,7 @@ impl VideoSettings {
         let quality = argument_value(&profile.ffmpeg_args, quality_argument)
             .and_then(|value| value.parse::<u8>().ok())
             .filter(|value| (0..=encoder.quality_max()).contains(value))
-            .unwrap_or_else(|| match encoder {
+            .unwrap_or(match encoder {
                 VideoEncoder::LibsvtAv1 => 32,
                 _ => 23,
             });
@@ -453,105 +421,12 @@ impl VideoEncoder {
     }
 }
 
-fn argument_value<'a>(arguments: &'a [String], argument: &str) -> Option<&'a str> {
-    arguments
-        .windows(2)
-        .find(|pair| pair[0] == argument)
-        .map(|pair| pair[1].as_str())
-}
-
-fn dictionary_value<'a>(arguments: &'a [String], argument: &str, key: &str) -> Option<&'a str> {
-    argument_value(arguments, argument)?
-        .split(':')
-        .find_map(|entry| {
-            let (entry_key, value) = entry.split_once('=')?;
-            (entry_key == key).then_some(value)
-        })
-}
-
-fn replace_or_append_argument(arguments: &mut Vec<String>, argument: &str, value: String) {
-    if let Some(index) = arguments.iter().position(|existing| existing == argument) {
-        if let Some(existing_value) = arguments.get_mut(index + 1) {
-            *existing_value = value;
-            return;
-        }
-    }
-
-    arguments.push(argument.to_owned());
-    arguments.push(value);
-}
-
-fn replace_or_remove_argument(arguments: &mut Vec<String>, argument: &str, value: Option<&str>) {
-    let existing_index = arguments.iter().position(|existing| existing == argument);
-    match (existing_index, value) {
-        (Some(index), Some(value)) => {
-            if let Some(existing_value) = arguments.get_mut(index + 1) {
-                *existing_value = value.to_owned();
-            }
-        }
-        (Some(index), None) => {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        }
-        (None, Some(value)) => {
-            arguments.push(argument.to_owned());
-            arguments.push(value.to_owned());
-        }
-        (None, None) => {}
-    }
-}
-
-fn replace_or_remove_dictionary_value(
-    arguments: &mut Vec<String>,
-    argument: &str,
-    key: &str,
-    value: Option<&str>,
-) {
-    let existing_index = arguments.iter().position(|existing| existing == argument);
-    let mut entries = existing_index
-        .and_then(|index| arguments.get(index + 1))
-        .map(|dictionary| {
-            dictionary
-                .split(':')
-                .filter(|entry| {
-                    entry
-                        .split_once('=')
-                        .is_none_or(|(entry_key, _)| entry_key != key)
-                })
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    if let Some(value) = value {
-        entries.push(format!("{key}={value}"));
-    }
-
-    match (existing_index, entries.is_empty()) {
-        (Some(index), true) => {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        }
-        (Some(index), false) => {
-            if let Some(existing_value) = arguments.get_mut(index + 1) {
-                *existing_value = entries.join(":");
-            }
-        }
-        (None, false) => {
-            arguments.push(argument.to_owned());
-            arguments.push(entries.join(":"));
-        }
-        (None, true) => {}
-    }
-}
-
 fn strip_frame_rate_arguments(arguments: &mut Vec<String>) {
-    let mut index = 0;
-    while index < arguments.len() {
-        if matches!(arguments[index].as_str(), "-r" | "-fps_mode") {
-            arguments.drain(index..(index + 2).min(arguments.len()));
-        } else {
-            index += 1;
-        }
-    }
+    crate::arguments::remove_where(arguments, |argument| {
+        ["-r", "-fps_mode"]
+            .iter()
+            .any(|option| crate::arguments::matches_scope(argument, option))
+    });
 }
 
 fn frame_rate_argument(frame_rate: f64) -> String {

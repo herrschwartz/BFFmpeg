@@ -74,7 +74,6 @@ pub struct MediaInfo {
     pub dynamic_range: Option<String>,
     pub video_bitrate: Option<VideoBitrate>,
     pub audio_streams: Vec<AudioStreamInfo>,
-    #[allow(dead_code)]
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
 }
 
@@ -116,11 +115,6 @@ impl SubtitleStreamInfo {
             "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvdsub" | "dvb_subtitle" | "xsub"
         )
     }
-
-    #[allow(dead_code)]
-    pub fn is_text(&self) -> bool {
-        !self.is_bitmap()
-    }
 }
 
 #[derive(Debug)]
@@ -130,6 +124,7 @@ pub struct AppModel {
     pub selected_profile: String,
     pub current_folder: PathBuf,
     pub video_files: Vec<VideoFile>,
+    pub folder_loading: bool,
     pub folder_scan_error: Option<String>,
     pub selected_video_index: Option<usize>,
     pub selected_media_info: Option<MediaInfo>,
@@ -150,7 +145,6 @@ impl AppModel {
             .map_err(|error| format!("Could not parse {}: {error}", config_path.display()))?;
         let current_folder = env::current_dir()
             .map_err(|error| format!("Could not determine the current folder: {error}"))?;
-        let (video_files, folder_scan_error) = read_video_files(&current_folder);
 
         let selected_profile = config
             .default_profile
@@ -166,8 +160,9 @@ impl AppModel {
             selected_profile,
             output_directory: current_folder.join("out").display().to_string(),
             current_folder,
-            video_files,
-            folder_scan_error,
+            video_files: Vec::new(),
+            folder_scan_error: None,
+            folder_loading: true,
             selected_video_index: None,
             selected_media_info: None,
             media_info_error: None,
@@ -179,11 +174,11 @@ impl AppModel {
     }
 
     pub fn set_current_folder(&mut self, folder: PathBuf) {
-        let (video_files, folder_scan_error) = read_video_files(&folder);
         self.output_directory = folder.join("out").display().to_string();
         self.current_folder = folder;
-        self.video_files = video_files;
-        self.folder_scan_error = folder_scan_error;
+        self.video_files.clear();
+        self.folder_scan_error = None;
+        self.folder_loading = true;
         self.selected_video_index = None;
         self.selected_media_info = None;
         self.media_info_error = None;
@@ -204,45 +199,6 @@ impl AppModel {
             .filter(|file| file.selected_for_batch)
             .count()
     }
-}
-
-fn read_video_files(folder: &std::path::Path) -> (Vec<VideoFile>, Option<String>) {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return (
-                Vec::new(),
-                Some(format!("Could not list {}: {error}", folder.display())),
-            );
-        }
-    };
-
-    let mut files = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            let path = entry.path();
-            (metadata.is_file() && is_video_file(&path)).then(|| VideoFile {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path,
-                size_bytes: metadata.len(),
-                selected_for_batch: true,
-            })
-        })
-        .collect::<Vec<_>>();
-    files.sort_by_cached_key(|file| file.name.to_lowercase());
-
-    (files, None)
-}
-
-fn is_video_file(path: &std::path::Path) -> bool {
-    const VIDEO_EXTENSIONS: &[&str] = &[
-        "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "webm", "wmv",
-    ];
-
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| VIDEO_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
 }
 
 fn find_config_path() -> Result<PathBuf, String> {

@@ -55,14 +55,36 @@ pub fn set_optional(arguments: &mut Vec<String>, option: &str, value: Option<&st
     }
 }
 
+pub const SVT_PARAMS: &str = "-svtav1-params";
+
 pub fn dictionary_value<'a>(arguments: &'a [String], option: &str, key: &str) -> Option<&'a str> {
-    value(arguments, option)?
-        .split(':')
+    values(arguments, option)
+        .into_iter()
         .rev()
-        .find_map(|entry| {
-            let (entry_key, value) = entry.split_once('=')?;
-            (entry_key == key).then_some(value)
+        .find_map(|block| {
+            block.rsplit(':').find_map(|entry| {
+                let (entry_key, value) = entry.split_once('=')?;
+                (entry_key == key).then_some(value)
+            })
         })
+}
+
+// FFmpeg replaces the entire SVT dictionary when the option is repeated.
+// Fold older presets and new overrides into a single block, last key wins.
+pub fn merge_svt_params(arguments: &mut Vec<String>) {
+    let blocks = values(arguments, SVT_PARAMS);
+    if blocks.is_empty() {
+        return;
+    }
+    let mut entries = Vec::new();
+    for entry in blocks.into_iter().flat_map(|block| block.split(':')) {
+        if let Some((key, _)) = entry.split_once('=') {
+            entries.retain(|old: &&str| old.split_once('=').is_none_or(|(name, _)| name != key));
+        }
+        entries.push(entry);
+    }
+    let merged = entries.join(":");
+    set(arguments, SVT_PARAMS, merged);
 }
 
 pub fn set_dictionary_value(
@@ -107,6 +129,29 @@ mod tests {
     use super::*;
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn merges_svt_presets_and_overrides_without_changing_maps() {
+        let mut arguments = args(&[
+            "-map",
+            "0",
+            SVT_PARAMS,
+            "film-grain=8:tune=0",
+            "-map",
+            "-0:s",
+            SVT_PARAMS,
+            "sharpness=1",
+            SVT_PARAMS,
+            "film-grain=12",
+        ]);
+        assert_eq!(dictionary_value(&arguments, SVT_PARAMS, "tune"), Some("0"));
+        merge_svt_params(&mut arguments);
+        assert_eq!(
+            values(&arguments, SVT_PARAMS),
+            ["tune=0:sharpness=1:film-grain=12"]
+        );
+        assert_eq!(values(&arguments, "-map"), ["0", "-0:s"]);
     }
 
     #[test]

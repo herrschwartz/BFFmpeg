@@ -1,4 +1,4 @@
-use crate::controllers::video::{VideoController, format_clip_time};
+use crate::controllers::video::{ClipSettings, VideoController, format_clip_time};
 use crate::media_values::{format_frame_rate, frame_rates_match};
 use crate::model::AppModel;
 use eframe::egui::{self, RichText};
@@ -14,7 +14,12 @@ const COMMON_FRAME_RATES: [(f64, &str); 8] = [
     (60.0, "60 FPS"),
 ];
 
-pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut VideoController) {
+pub fn show(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    controller: &mut VideoController,
+    snip_clip: Option<ClipSettings>,
+) {
     ui.heading("Video");
 
     if let Some(settings) = controller.settings_mut() {
@@ -95,76 +100,95 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut VideoControlle
     ui.add_space(12.0);
     show_frame_rate_settings(ui, model, controller);
     ui.add_space(12.0);
-    show_clip_settings(ui, model, controller);
+    show_clip_settings(ui, model, controller, snip_clip);
 }
 
-fn show_clip_settings(ui: &mut egui::Ui, model: &AppModel, controller: &mut VideoController) {
+fn show_clip_settings(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    controller: &mut VideoController,
+    snip_clip: Option<ClipSettings>,
+) {
     ui.group(|ui| {
         ui.label(RichText::new("Clip").strong());
-        ui.checkbox(&mut controller.clip_enabled, "Create a clip from each video");
-        if !controller.clip_enabled {
-            ui.label(RichText::new("The full duration of each selected file is encoded.").weak());
-            return;
+        if let Some(clip) = snip_clip {
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 200, 50),
+                format!(
+                    "Snip Mode trim is active ({} to {}). Edit or reset it in the Crop tab.",
+                    format_clip_time(clip.start_seconds),
+                    format_clip_time(clip.start_seconds + clip.duration_seconds)
+                ),
+            );
         }
-
-        ui.horizontal(|ui| {
-            ui.label("Start time:");
-            ui.add(
-                egui::TextEdit::singleline(&mut controller.clip_start)
-                    .desired_width(110.0)
-                    .hint_text("HH:MM:SS"),
-            );
-            ui.label("Clip duration:");
-            ui.add(
-                egui::TextEdit::singleline(&mut controller.clip_duration)
-                    .desired_width(110.0)
-                    .hint_text("HH:MM:SS"),
-            );
-        });
-
-        match controller.clip_settings() {
-            Ok(Some(clip)) => {
-                let end_seconds = clip.start_seconds + clip.duration_seconds;
+        ui.add_enabled_ui(snip_clip.is_none(), |ui| {
+            ui.checkbox(&mut controller.clip_enabled, "Create a clip from each video");
+            if !controller.clip_enabled {
                 ui.label(
-                    RichText::new(format!(
-                        "Output range: {} to {}",
-                        format_clip_time(clip.start_seconds),
-                        format_clip_time(end_seconds)
-                    ))
-                    .weak(),
+                    RichText::new("The full duration of each selected file is encoded.").weak(),
                 );
-                if let Some(source_duration) = model
-                    .selected_media_info
-                    .as_ref()
-                    .and_then(|info| info.duration_seconds)
-                {
-                    if clip.start_seconds >= source_duration {
-                        ui.colored_label(
-                            egui::Color32::LIGHT_RED,
-                            "The clip starts after the selected file ends.",
-                        );
-                    } else if end_seconds > source_duration {
-                        ui.label(
-                            RichText::new(format!(
-                                "The selected file ends at {}; its clip will stop there.",
-                                format_clip_time(source_duration)
-                            ))
-                            .weak(),
-                        );
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("Start time:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut controller.clip_start)
+                        .desired_width(110.0)
+                        .hint_text("HH:MM:SS"),
+                );
+                ui.label("Clip duration:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut controller.clip_duration)
+                        .desired_width(110.0)
+                        .hint_text("HH:MM:SS"),
+                );
+            });
+
+            match controller.clip_settings() {
+                Ok(Some(clip)) => {
+                    let end_seconds = clip.start_seconds + clip.duration_seconds;
+                    ui.label(
+                        RichText::new(format!(
+                            "Output range: {} to {}",
+                            format_clip_time(clip.start_seconds),
+                            format_clip_time(end_seconds)
+                        ))
+                        .weak(),
+                    );
+                    if let Some(source_duration) = model
+                        .selected_media_info
+                        .as_ref()
+                        .and_then(|info| info.duration_seconds)
+                    {
+                        if clip.start_seconds >= source_duration {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                "The clip starts after the selected file ends.",
+                            );
+                        } else if end_seconds > source_duration {
+                            ui.label(
+                                RichText::new(format!(
+                                    "The selected file ends at {}; its clip will stop there.",
+                                    format_clip_time(source_duration)
+                                ))
+                                .weak(),
+                            );
+                        }
                     }
                 }
+                Ok(None) => {}
+                Err(error) => {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
-        }
-        ui.label(
-            RichText::new(
-                "Use seconds, MM:SS, or HH:MM:SS. The same window is applied to every selected file.",
-            )
-            .weak(),
-        );
+            ui.label(
+                RichText::new(
+                    "Use seconds, MM:SS, or HH:MM:SS. The same window is applied to every selected file.",
+                )
+                .weak(),
+            );
+        });
     });
 }
 

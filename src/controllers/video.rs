@@ -204,6 +204,7 @@ impl VideoController {
 
     pub fn effective_ffmpeg_args(&self, profile: &Profile) -> Vec<String> {
         let mut arguments = profile.ffmpeg_args.clone();
+        crate::arguments::merge_svt_params(&mut arguments);
         if let Some(settings) = &self.settings {
             replace_or_append_argument(
                 &mut arguments,
@@ -216,12 +217,17 @@ impl VideoController {
                 settings.speed_argument().to_owned(),
             );
             match settings.encoder {
-                VideoEncoder::LibsvtAv1 => replace_or_remove_dictionary_value(
-                    &mut arguments,
-                    "-svtav1-params",
-                    "tune",
-                    settings.tune.svt_av1_value(),
-                ),
+                VideoEncoder::LibsvtAv1 => {
+                    // Preserve custom tune values the Video tab cannot represent.
+                    let original = dictionary_value(&profile.ffmpeg_args, "-svtav1-params", "tune");
+                    let custom = original.filter(|value| VideoTune::from_svt_av1_value(value).is_none());
+                    replace_or_remove_dictionary_value(
+                        &mut arguments,
+                        "-svtav1-params",
+                        "tune",
+                        settings.tune.svt_av1_value().or(custom),
+                    );
+                }
                 _ => {
                     replace_or_remove_argument(&mut arguments, "-tune", settings.tune.ffmpeg_name())
                 }
@@ -476,6 +482,84 @@ mod tests {
         assert!(matches!(settings.encoder, VideoEncoder::HevcNvenc));
         assert_eq!(settings.quality, 23);
         assert_eq!(settings.speed, 7);
+    }
+
+    #[test]
+    fn bundled_av1_presets_retain_encoder_quality_and_speed_in_the_editor() {
+        let config: crate::model::Config =
+            serde_json::from_str(include_str!("../../config.json")).unwrap();
+        for (name, encoder, speed, quality_option, quality) in [
+            ("AV1 SVT 10bit Fast", "libsvtav1", "8", "-crf", "34"),
+            ("AV1 SVT 10bit Balanced", "libsvtav1", "6", "-crf", "28"),
+            ("AV1 SVT 10bit Film", "libsvtav1", "4", "-crf", "20"),
+            ("AV1 SVT 10bit HDR", "libsvtav1", "4", "-crf", "22"),
+            ("AV1 NVENC 10bit Fast", "av1_nvenc", "p3", "-cq", "32"),
+            ("AV1 NVENC 10bit Balanced", "av1_nvenc", "p5", "-cq", "28"),
+            (
+                "AV1 NVENC 10bit High Quality",
+                "av1_nvenc",
+                "p7",
+                "-cq",
+                "24",
+            ),
+        ] {
+            let profile = &config.profiles[name];
+            let mut controller = VideoController::default();
+            controller.load_profile(profile);
+            assert!(controller.settings_mut().is_some(), "{name}");
+            let args = controller.effective_ffmpeg_args(profile);
+            assert_eq!(argument_value(&args, "-c:v"), Some(encoder), "{name}");
+            assert_eq!(argument_value(&args, "-preset"), Some(speed), "{name}");
+            assert_eq!(
+                argument_value(&args, quality_option),
+                Some(quality),
+                "{name}"
+            );
+            assert_eq!(argument_value(&args, "-c:a"), Some("copy"), "{name}");
+            if name == "AV1 SVT 10bit Film" {
+                assert_eq!(
+                    dictionary_value(&args, "-svtav1-params", "film-grain"),
+                    Some("8"),
+                    "{name}"
+                );
+            }
+            if name == "AV1 SVT 10bit HDR" {
+                assert_eq!(argument_value(&args, "-pix_fmt"), Some("yuv420p10le"), "{name}");
+                assert_eq!(
+                    argument_value(&args, "-color_primaries"),
+                    Some("bt2020"),
+                    "{name}"
+                );
+                assert_eq!(
+                    argument_value(&args, "-color_trc"),
+                    Some("smpte2084"),
+                    "{name}"
+                );
+                assert_eq!(
+                    argument_value(&args, "-colorspace"),
+                    Some("bt2020nc"),
+                    "{name}"
+                );
+                assert_eq!(argument_value(&args, "-color_range"), Some("tv"), "{name}");
+                for (key, expected) in [
+                    ("enable-qm", "1"),
+                    ("qm-min", "0"),
+                    ("qm-max", "15"),
+                    ("enable-variance-boost", "1"),
+                    ("variance-boost-strength", "2"),
+                    ("variance-octile", "6"),
+                    ("luminance-qp-bias", "10"),
+                    ("sharpness", "1"),
+                    ("tune", "0"),
+                ] {
+                    assert_eq!(
+                        dictionary_value(&args, "-svtav1-params", key),
+                        Some(expected),
+                        "{name} {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

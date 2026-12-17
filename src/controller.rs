@@ -1,6 +1,7 @@
 use crate::controllers::{
-    audio::AudioController, encoding::EncodingController, files::FilesController,
-    scale::ScaleController, subtitles::SubtitlesController, video::VideoController,
+    audio::AudioController, crop::CropController, encoding::EncodingController,
+    files::FilesController, scale::ScaleController, subtitles::SubtitlesController,
+    video::VideoController,
 };
 use crate::model::{AppModel, Profile};
 use std::fs;
@@ -12,13 +13,21 @@ pub struct AppController {
     pub files: FilesController,
     pub video: VideoController,
     pub scale: ScaleController,
+    pub crop: CropController,
     pub encoding: EncodingController,
     pub audio: AudioController,
     pub subtitles: SubtitlesController,
 }
 
 impl AppController {
+    pub fn sync_container_settings(&mut self) {
+        if let Some(model) = &self.model {
+            self.audio.sync_container(model);
+        }
+    }
+
     pub fn poll_background_tasks(&mut self) {
+        self.sync_container_settings();
         let mut folder_changed = false;
         if let Some(model) = &mut self.model {
             folder_changed = self.files.poll_folder(model);
@@ -36,12 +45,14 @@ impl AppController {
         self.audio.poll_scan();
         self.subtitles.poll_scan();
         self.scale.poll_scan();
+        self.crop.poll();
     }
     pub fn is_inspecting(&self) -> bool {
         self.files.is_scanning()
             || self.audio.is_scanning()
             || self.subtitles.is_scanning()
             || self.scale.is_scanning()
+            || self.crop.is_working()
     }
 
     pub fn new() -> Self {
@@ -51,6 +62,7 @@ impl AppController {
             files: FilesController::default(),
             video: VideoController::default(),
             scale: ScaleController::default(),
+            crop: CropController::default(),
             encoding: EncodingController::default(),
             audio: AudioController::default(),
             subtitles: SubtitlesController::default(),
@@ -199,6 +211,7 @@ impl AppController {
             self.scale.refresh_for_folder(model);
             self.audio.refresh_for_folder(model);
             self.subtitles.refresh_for_folder(model);
+            self.crop.sync_source(model);
         }
     }
 
@@ -211,6 +224,15 @@ impl AppController {
         if let Some(profile) = selected_profile {
             self.video.load_profile(&profile);
         }
+    }
+
+    pub fn effective_clip_settings(
+        &self,
+    ) -> Result<Option<crate::controllers::video::ClipSettings>, String> {
+        if let Some(clip) = self.crop.snip_clip_settings() {
+            return Ok(Some(clip));
+        }
+        self.video.clip_settings()
     }
 }
 

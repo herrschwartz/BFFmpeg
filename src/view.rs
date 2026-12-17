@@ -1,4 +1,4 @@
-use crate::controller::{AppController, parse_advanced_ffmpeg_args};
+use crate::controller::AppController;
 use crate::media_values::format_media_time;
 use crate::model::Profile;
 use crate::views;
@@ -10,6 +10,7 @@ enum SettingsTab {
     Files,
     Video,
     Scale,
+    Crop,
     Audio,
     Subtitles,
 }
@@ -25,11 +26,19 @@ pub struct EncoderApp {
     preset_dialog_error: Option<String>,
     show_save_preset_dialog: bool,
     pending_delete_preset: Option<String>,
+    show_batch_trim_confirm_dialog: bool,
 }
 
 struct AdvancedParameter {
     display: String,
     arguments: Vec<String>,
+}
+
+fn apply_advanced_parameters(arguments: &mut Vec<String>, parameters: &[AdvancedParameter]) {
+    for parameter in parameters {
+        arguments.extend(parameter.arguments.iter().cloned());
+    }
+    crate::arguments::merge_svt_params(arguments);
 }
 
 #[derive(Default)]
@@ -52,6 +61,7 @@ impl EncoderApp {
             preset_dialog_error: None,
             show_save_preset_dialog: false,
             pending_delete_preset: None,
+            show_batch_trim_confirm_dialog: false,
         }
     }
 
@@ -61,9 +71,7 @@ impl EncoderApp {
             .selected_profile()
             .ok_or_else(|| "No preset is selected.".to_owned())?;
         let mut arguments = self.controller.video.effective_ffmpeg_args(profile);
-        for parameter in &self.advanced_parameters {
-            arguments.extend(parameter.arguments.iter().cloned());
-        }
+        apply_advanced_parameters(&mut arguments, &self.advanced_parameters);
         Ok(arguments)
     }
 
@@ -82,17 +90,17 @@ impl EncoderApp {
             .unwrap_or(crate::model::OutputContainer::Mkv);
         let audio_reference = self.controller.audio.mapping_reference()?;
         let subtitle_reference = self.controller.subtitles.mapping_reference()?;
-        let arguments = effective_command_arguments(
+        let arguments = base_command_arguments(
             profile,
             container,
             &self.controller.video,
             &self.controller.scale,
             &self.controller.audio,
             &self.controller.subtitles,
-            &[],
         );
         Ok(crate::controllers::encoding::EncodingOptions {
             arguments,
+            copy_all_audio: self.controller.audio.copies_all_audio(),
             audio_reference,
             subtitle_reference,
             advanced_arguments: self
@@ -100,6 +108,7 @@ impl EncoderApp {
                 .iter()
                 .flat_map(|parameter| parameter.arguments.iter().cloned())
                 .collect(),
+            crop: self.controller.crop.selection,
         })
     }
 
@@ -117,9 +126,10 @@ impl EncoderApp {
     }
 
     fn start_preview_encode(&mut self, request: crate::views::files::PreviewEncodeRequest) {
+        self.controller.crop.pause_playback();
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
-            let clip_settings = self.controller.video.clip_settings()?;
+            let clip_settings = self.controller.effective_clip_settings()?;
             let target_size_megabytes = self.controller.model.as_ref().and_then(|model| {
                 model
                     .target_size_enabled
@@ -143,9 +153,10 @@ impl EncoderApp {
     }
 
     fn start_batch_encode(&mut self) {
+        self.controller.crop.pause_playback();
         let result = self.current_command_arguments().and_then(|arguments| {
             let (output_directory, container) = self.output_settings()?;
-            let clip_settings = self.controller.video.clip_settings()?;
+            let clip_settings = self.controller.effective_clip_settings()?;
             let model = self
                 .controller
                 .model
@@ -272,24 +283,29 @@ impl EncoderApp {
         }
 
         let mut open = true;
+        let Some(profile) = self.controller.selected_profile() else {
+            return;
+        };
+        let base = self.controller.video.effective_ffmpeg_args(profile);
+        let mut active = base.clone();
+        apply_advanced_parameters(&mut active, &self.advanced_parameters);
         let mut add_parameter = false;
         let mut cancel = false;
-        egui::Window::new("Add advanced FFmpeg parameter")
+        egui::Window::new("Advanced FFmpeg parameters")
             .collapsible(false)
-            .resizable(false)
+            .default_width(540.0)
+            .vscroll(true)
             .open(&mut open)
             .show(context, |ui| {
-                ui.label("Enter one or more output parameters to append to the command.");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.advanced_parameter_input)
-                        .desired_width(420.0),
-                );
+                if views::advanced::editor(ui, &base, &active, &mut self.advanced_parameter_input) {
+                    self.advanced_parameter_error = None;
+                }
                 if let Some(error) = &self.advanced_parameter_error {
                     ui.colored_label(Color32::LIGHT_RED, error);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Add parameter").clicked() {
+                    if ui.button("Apply").clicked() {
                         add_parameter = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -299,7 +315,7 @@ impl EncoderApp {
             });
 
         if add_parameter {
-            match parse_advanced_ffmpeg_args(&self.advanced_parameter_input) {
+            match views::advanced::parse(&self.advanced_parameter_input, &active) {
                 Ok(arguments) => {
                     self.advanced_parameters.push(AdvancedParameter {
                         display: self.advanced_parameter_input.trim().to_owned(),
@@ -402,6 +418,49 @@ impl EncoderApp {
             self.pending_delete_preset = None;
         }
     }
+
+    fn show_batch_trim_confirm_dialog(&mut self, context: &egui::Context) {
+        if !self.show_batch_trim_confirm_dialog {
+            return;
+        }
+        let batch_count = self
+            .controller
+            .model
+            .as_ref()
+            .map(crate::model::AppModel::selected_batch_file_count)
+            .unwrap_or(0);
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Apply Snip Mode trim to all batch files?")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(context, |ui| {
+                ui.label(format!(
+                    "{batch_count} videos are selected for batch encoding. Snip Mode only previews the first selected video, and its trim range will apply to all {batch_count} files."
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("Encode all {batch_count} files"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.show_batch_trim_confirm_dialog = false;
+            self.start_batch_encode();
+        } else if !open || cancel {
+            self.show_batch_trim_confirm_dialog = false;
+        }
+    }
 }
 
 impl eframe::App for EncoderApp {
@@ -416,7 +475,13 @@ impl eframe::App for EncoderApp {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        if self.controller.is_inspecting() {
+        if self.active_tab != SettingsTab::Crop {
+            self.controller.crop.pause_playback();
+        }
+        if self.controller.crop.is_playing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.controller.is_inspecting() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -448,6 +513,7 @@ impl eframe::App for EncoderApp {
                 tab_button(ui, &mut self.active_tab, SettingsTab::Files, "Files");
                 tab_button(ui, &mut self.active_tab, SettingsTab::Video, "Video");
                 tab_button(ui, &mut self.active_tab, SettingsTab::Scale, "Scale");
+                tab_button(ui, &mut self.active_tab, SettingsTab::Crop, "Crop");
                 tab_button(ui, &mut self.active_tab, SettingsTab::Audio, "Audio");
                 tab_button(
                     ui,
@@ -474,11 +540,13 @@ impl eframe::App for EncoderApp {
             .as_ref()
             .map(|model| model.selected_profile.clone())
             .unwrap_or_default();
-        let can_start_batch = self
+        let selected_batch_file_count = self
             .controller
             .model
             .as_ref()
-            .is_some_and(|model| model.selected_batch_file_count() > 0);
+            .map(crate::model::AppModel::selected_batch_file_count)
+            .unwrap_or(0);
+        let can_start_batch = selected_batch_file_count > 0;
         let target_size_megabytes = self.controller.model.as_ref().and_then(|model| {
             model
                 .target_size_enabled
@@ -563,10 +631,12 @@ impl eframe::App for EncoderApp {
                     output_container,
                     &self.controller.video,
                     &self.controller.scale,
+                    &self.controller.crop,
                     &self.controller.audio,
                     &self.controller.subtitles,
                     &mut self.advanced_parameters,
                     target_size_megabytes,
+                    selected_batch_file_count,
                     can_start_batch,
                     encoding_is_running,
                 );
@@ -576,7 +646,11 @@ impl eframe::App for EncoderApp {
                     self.show_advanced_parameter_dialog = true;
                 }
                 if command_actions.start_encode {
-                    self.start_batch_encode();
+                    if self.controller.crop.has_active_trim() && selected_batch_file_count > 1 {
+                        self.show_batch_trim_confirm_dialog = true;
+                    } else {
+                        self.start_batch_encode();
+                    }
                 }
                 ui.add_space(16.0);
             }
@@ -594,6 +668,7 @@ impl eframe::App for EncoderApp {
                             files,
                             video,
                             scale,
+                            crop,
                             audio,
                             subtitles,
                             ..
@@ -606,8 +681,11 @@ impl eframe::App for EncoderApp {
                                     preview_encode_request = actions.preview_encode_request;
                                     batch_selection_changed = actions.batch_selection_changed;
                                 }
-                                SettingsTab::Video => views::video::show(ui, model, video),
+                                SettingsTab::Video => {
+                                    views::video::show(ui, model, video, crop.snip_clip_settings())
+                                }
                                 SettingsTab::Scale => views::scale::show(ui, model, scale),
+                                SettingsTab::Crop => views::crop::show(ui, model, crop),
                                 SettingsTab::Audio => views::audio::show(ui, model, audio),
                                 SettingsTab::Subtitles => {
                                     views::subtitles::show(ui, model, subtitles)
@@ -623,9 +701,11 @@ impl eframe::App for EncoderApp {
             });
         });
 
+        self.controller.sync_container_settings();
         self.show_advanced_parameter_dialog(ui.ctx());
         self.show_save_preset_dialog(ui.ctx());
         self.show_delete_preset_dialog(ui.ctx());
+        self.show_batch_trim_confirm_dialog(ui.ctx());
         if batch_selection_changed {
             self.controller.refresh_for_batch_selection();
         }
@@ -649,10 +729,12 @@ fn profile_details(
     output_container: crate::model::OutputContainer,
     video_controller: &crate::controllers::video::VideoController,
     scale_controller: &crate::controllers::scale::ScaleController,
+    crop_controller: &crate::controllers::crop::CropController,
     audio_controller: &crate::controllers::audio::AudioController,
     subtitles_controller: &crate::controllers::subtitles::SubtitlesController,
     advanced_parameters: &mut Vec<AdvancedParameter>,
     target_size_megabytes: Option<f64>,
+    selected_batch_file_count: usize,
     can_start_batch: bool,
     encoding_is_running: bool,
 ) -> CommandActions {
@@ -686,21 +768,41 @@ fn profile_details(
                 .strong(),
             );
         }
-        match video_controller.clip_settings() {
-            Ok(Some(clip)) => {
+        match crop_controller.snip_clip_settings() {
+            Some(clip) => {
                 ui.label(
                     RichText::new(format!(
-                        "Clip input: -ss {} -t {}",
+                        "Clip input (Snip Mode): -ss {} -t {}",
                         crate::controllers::video::format_clip_time(clip.start_seconds),
                         crate::controllers::video::format_clip_time(clip.duration_seconds)
                     ))
                     .code(),
                 );
+                if selected_batch_file_count > 1 {
+                    ui.colored_label(
+                        Color32::from_rgb(245, 190, 75),
+                        format!(
+                            "Warning: Snip Mode trim will be applied to all {selected_batch_file_count} selected batch files."
+                        ),
+                    );
+                }
             }
-            Err(error) => {
-                ui.colored_label(Color32::LIGHT_RED, error);
-            }
-            Ok(None) => {}
+            None => match video_controller.clip_settings() {
+                Ok(Some(clip)) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Clip input: -ss {} -t {}",
+                            crate::controllers::video::format_clip_time(clip.start_seconds),
+                            crate::controllers::video::format_clip_time(clip.duration_seconds)
+                        ))
+                        .code(),
+                    );
+                }
+                Err(error) => {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                Ok(None) => {}
+            },
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -720,15 +822,17 @@ fn profile_details(
             }
         });
 
-        let command_arguments = effective_command_arguments(
+        let mut command_arguments = base_command_arguments(
             profile,
             output_container,
             video_controller,
             scale_controller,
             audio_controller,
             subtitles_controller,
-            advanced_parameters,
         );
+        apply_advanced_parameters(&mut command_arguments, advanced_parameters);
+        crate::controllers::audio::enforce_audio_policy(&mut command_arguments, output_container, audio_controller.copies_all_audio());
+        let command_arguments = crate::controllers::crop::apply_crop_filter(command_arguments, crop_controller.selection);
         let mut command_preview = command_arguments.join(" ");
         ui.add(
             egui::TextEdit::multiline(&mut command_preview)
@@ -741,23 +845,18 @@ fn profile_details(
     actions
 }
 
-fn effective_command_arguments(
+fn base_command_arguments(
     profile: &Profile,
     output_container: crate::model::OutputContainer,
     video_controller: &crate::controllers::video::VideoController,
     scale_controller: &crate::controllers::scale::ScaleController,
     audio_controller: &crate::controllers::audio::AudioController,
     subtitles_controller: &crate::controllers::subtitles::SubtitlesController,
-    advanced_parameters: &[AdvancedParameter],
 ) -> Vec<String> {
-    let mut arguments = subtitles_controller.apply_ffmpeg_args(
+    subtitles_controller.apply_ffmpeg_args(
         audio_controller.apply_ffmpeg_args(
             scale_controller.apply_ffmpeg_args(video_controller.effective_ffmpeg_args(profile)),
         ),
         output_container,
-    );
-    for parameter in advanced_parameters {
-        arguments.extend(parameter.arguments.iter().cloned());
-    }
-    arguments
+    )
 }

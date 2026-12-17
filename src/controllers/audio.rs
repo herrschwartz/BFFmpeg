@@ -1,9 +1,83 @@
 use crate::media::inspect_cancellable;
 
-use crate::model::{AppModel, AudioStreamInfo, VideoFile};
+use crate::model::{AppModel, AudioStreamInfo, OutputContainer, VideoFile};
 use crate::scan::{ScanState, ScanWorker};
 
+/// Apply the application's container policy after presets and advanced overrides.
+pub fn enforce_audio_policy(
+    arguments: &mut Vec<String>,
+    container: OutputContainer,
+    copy_all: bool,
+) {
+    if copy_all && !container.requires_opus_audio() {
+        strip_audio_output_arguments(arguments);
+        arguments.retain(|argument| argument != "-an");
+        crate::arguments::remove_where(arguments, |argument| {
+            [
+                "-af",
+                "-filter:a",
+                "-ar",
+                "-vbr",
+                "-application",
+                "-mapping_family",
+            ]
+            .iter()
+            .any(|option| crate::arguments::matches_scope(argument, option))
+        });
+        ensure_all_audio_mapped(arguments);
+        arguments.extend(["-c:a".to_owned(), "copy".to_owned()]);
+        return;
+    }
+    if !container.requires_opus_audio() {
+        return;
+    }
+    crate::arguments::remove_where(arguments, |argument| {
+        ["-c:a", "-codec:a", "-acodec"]
+            .iter()
+            .any(|option| crate::arguments::matches_scope(argument, option))
+    });
+    arguments.extend(["-c:a".to_owned(), "libopus".to_owned()]);
+    if !arguments
+        .iter()
+        .any(|argument| crate::arguments::matches_scope(argument, "-b:a") || argument == "-ab")
+    {
+        arguments.extend([
+            "-b:a".to_owned(),
+            format!("{}k", AudioCodec::Opus.default_bitrate()),
+        ]);
+    }
+}
+
+fn ensure_all_audio_mapped(arguments: &mut Vec<String>) {
+    let maps = crate::arguments::values(arguments, "-map");
+    if maps.is_empty() || maps[0].starts_with('-') {
+        arguments.splice(0..0, ["-map".to_owned(), "0".to_owned()]);
+    }
+    let maps = crate::arguments::values(arguments, "-map");
+    let mut audio_maps = maps
+        .iter()
+        .map(|map| map.trim_end_matches('?'))
+        .filter(|map| {
+            // Typed mappings for other streams cannot change the audio selection.
+            let selector = map.trim_start_matches('-');
+            !["0:v", "0:V", "0:s", "0:t", "0:d"].iter().any(|kind| {
+                selector == *kind
+                    || selector
+                        .strip_prefix(kind)
+                        .is_some_and(|tail| tail.starts_with(':'))
+            })
+        });
+    if matches!(audio_maps.next(), Some("0" | "0:a")) && audio_maps.next().is_none() {
+        return;
+    }
+    if !maps.ends_with(&["-0:a?", "0:a?"]) {
+        arguments.extend(["-map", "-0:a?", "-map", "0:a?"].map(str::to_owned));
+    }
+}
+
 pub struct AudioController {
+    history: super::TrackHistory<AudioStreamInfo, AudioTrackSettings>,
+    container: OutputContainer,
     pub passthrough_all_audio: bool,
     scan_state: AudioScanState,
     track_settings: Vec<AudioTrackSettings>,
@@ -37,6 +111,22 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
+    pub fn available(container: OutputContainer) -> &'static [Self] {
+        if container.requires_opus_audio() {
+            &[Self::Opus]
+        } else {
+            &Self::ALL
+        }
+    }
+    pub fn bitrates_for_channels(self, channels: u32) -> &'static [u32] {
+        let values = self.bitrate_options();
+        if self == Self::Opus {
+            &values[..values.partition_point(|value| *value <= channels.max(1).saturating_mul(256))]
+        } else {
+            values
+        }
+    }
+
     pub const ALL: [Self; 6] = [
         Self::Passthrough,
         Self::Aac,
@@ -66,7 +156,11 @@ impl AudioCodec {
             Self::Aac => &[112, 128, 160, 192, 224, 256, 320, 384, 512],
             Self::Eac3 => &[192, 256, 384, 448, 512, 576, 640, 768, 1_024],
             Self::Ac3 => &[192, 256, 384, 448, 512, 576, 640],
-            Self::Opus => &[80, 96, 128, 160, 192, 256, 320, 384, 512],
+            Self::Opus => &[
+                6, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192,
+                224, 256, 288, 320, 352, 384, 448, 480, 510, 512, 576, 640, 768, 896, 1024, 1280,
+                1536, 1792, 2048,
+            ],
             Self::Passthrough | Self::Flac => &[],
         }
     }
@@ -128,6 +222,39 @@ pub struct AudioTrackSettings {
     pub codec: AudioCodec,
     pub bitrate_kbps: u32,
     pub channels: AudioChannels,
+    webm_bitrate_kbps: u32,
+}
+
+impl AudioTrackSettings {
+    pub fn for_container(mut self, container: OutputContainer) -> Self {
+        if container.requires_opus_audio() && self.codec != AudioCodec::Opus {
+            self.codec = AudioCodec::Opus;
+            self.bitrate_kbps = self.webm_bitrate_kbps;
+        }
+        self
+    }
+
+    pub fn store_edits(&mut self, edited: Self, container: OutputContainer) {
+        if container.requires_opus_audio() && self.codec != AudioCodec::Opus {
+            self.selected = edited.selected;
+            self.channels = edited.channels;
+            self.webm_bitrate_kbps = edited.bitrate_kbps;
+        } else {
+            *self = edited;
+        }
+    }
+
+    pub fn normalize_bitrate(&mut self, source_channels: Option<u32>) {
+        if self.codec == AudioCodec::Opus {
+            let channels = self
+                .channels
+                .channel_count()
+                .or(source_channels)
+                .unwrap_or(2);
+            let maximum = *self.codec.bitrates_for_channels(channels).last().unwrap();
+            self.bitrate_kbps = self.bitrate_kbps.clamp(6, maximum);
+        }
+    }
 }
 
 impl Default for AudioTrackSettings {
@@ -137,6 +264,7 @@ impl Default for AudioTrackSettings {
             codec: AudioCodec::Passthrough,
             bitrate_kbps: 0,
             channels: AudioChannels::Original,
+            webm_bitrate_kbps: AudioCodec::Opus.default_bitrate(),
         }
     }
 }
@@ -144,6 +272,8 @@ impl Default for AudioTrackSettings {
 impl Default for AudioController {
     fn default() -> Self {
         Self {
+            container: OutputContainer::Mkv,
+            history: Default::default(),
             passthrough_all_audio: true,
             scan_state: AudioScanState::Idle,
             track_settings: Vec::new(),
@@ -153,8 +283,29 @@ impl Default for AudioController {
 }
 
 impl AudioController {
+    pub fn sync_container(&mut self, model: &AppModel) {
+        let was_copying = self.copies_all_audio();
+        self.container = model.output_container;
+        if was_copying != self.copies_all_audio() {
+            self.update_passthrough(model);
+        }
+    }
+
+    pub fn copies_all_audio(&self) -> bool {
+        self.passthrough_all_audio && !self.container.requires_opus_audio()
+    }
+
+    pub fn unavailable_choices(&self) -> impl Iterator<Item = &AudioStreamInfo> {
+        self.history
+            .unavailable
+            .iter()
+            .filter_map(|(track, settings)| {
+                (*settings != AudioTrackSettings::default()).then_some(track)
+            })
+    }
+
     pub fn mapping_reference(&self) -> Result<Option<Vec<AudioStreamInfo>>, String> {
-        if self.passthrough_all_audio {
+        if self.copies_all_audio() {
             return Ok(None);
         }
         match &self.scan_state {
@@ -175,11 +326,10 @@ impl AudioController {
     }
 
     pub fn update_passthrough(&mut self, model: &AppModel) {
-        if self.passthrough_all_audio {
+        if self.copies_all_audio() {
             self.scan_receiver = None;
             self.scan_state = AudioScanState::Idle;
-            self.track_settings.clear();
-        } else {
+        } else if !model.folder_loading {
             self.start_audio_scan(&model.video_files);
         }
     }
@@ -187,20 +337,24 @@ impl AudioController {
     pub fn refresh_for_folder(&mut self, model: &AppModel) {
         self.scan_receiver = None;
         self.scan_state = AudioScanState::Idle;
-        self.track_settings.clear();
-
-        if !self.passthrough_all_audio && !model.folder_loading {
+        if model.folder_loading {
+            self.history = Default::default();
+            self.track_settings.clear();
+        } else if !self.copies_all_audio() {
             self.start_audio_scan(&model.video_files);
         }
     }
 
     pub fn poll_scan(&mut self) {
-        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state) {
-            self.track_settings = if let ScanState::Complete(result) = &self.scan_state {
-                vec![AudioTrackSettings::default(); result.reference_streams.len()]
-            } else {
-                Vec::new()
-            };
+        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state)
+            && let ScanState::Complete(result) = &self.scan_state
+            && result.mismatches.is_empty()
+        {
+            self.history.reconcile(
+                &mut self.track_settings,
+                &result.reference_streams,
+                crate::media::matching_audio_tracks,
+            );
         }
     }
 
@@ -212,7 +366,7 @@ impl AudioController {
         let AudioScanState::Complete(result) = &self.scan_state else {
             return arguments;
         };
-        if self.passthrough_all_audio || !result.mismatches.is_empty() {
+        if self.copies_all_audio() || !result.mismatches.is_empty() {
             return arguments;
         }
 
@@ -221,6 +375,13 @@ impl AudioController {
         arguments.push("-0:a".to_owned());
         let mut output_track_index = 0;
         for (source_track_index, settings) in self.track_settings.iter().enumerate() {
+            let mut settings = settings.for_container(self.container);
+            settings.normalize_bitrate(
+                result
+                    .reference_streams
+                    .get(source_track_index)
+                    .and_then(|stream| stream.channels),
+            );
             if !settings.selected {
                 continue;
             }
@@ -258,7 +419,6 @@ impl AudioController {
     }
 
     fn start_audio_scan(&mut self, video_files: &[VideoFile]) {
-        self.track_settings.clear();
         let worker = ScanWorker::start(
             video_files,
             |file, cancel| {
@@ -308,7 +468,7 @@ impl AudioController {
 
 fn strip_audio_output_arguments(arguments: &mut Vec<String>) {
     crate::arguments::remove_where(arguments, |argument| {
-        ["-c:a", "-b:a", "-ac", "-acodec", "-ab"]
+        ["-c:a", "-codec:a", "-b:a", "-ac", "-acodec", "-ab"]
             .iter()
             .any(|option| crate::arguments::matches_scope(argument, option))
     });
@@ -324,11 +484,177 @@ mod tests {
         AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState,
         AudioTrackSettings,
     };
-    use crate::model::AudioStreamInfo;
+    use crate::model::{AudioStreamInfo, OutputContainer};
+
+    #[test]
+    fn webm_switches_existing_tracks_to_opus_and_preserves_choices() {
+        let mut model = crate::test_support::model();
+        model.output_container = OutputContainer::Webm;
+        let mut controller = AudioController {
+            passthrough_all_audio: false,
+            track_settings: vec![
+                AudioTrackSettings {
+                    selected: false,
+                    codec: AudioCodec::Aac,
+                    bitrate_kbps: 320,
+                    channels: AudioChannels::Mono,
+                    ..Default::default()
+                },
+                AudioTrackSettings {
+                    codec: AudioCodec::Opus,
+                    bitrate_kbps: 384,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        controller.sync_container(&model);
+        assert!(
+            controller
+                .track_settings
+                .iter()
+                .all(|track| track.for_container(model.output_container).codec == AudioCodec::Opus)
+        );
+        assert_eq!(
+            controller.track_settings[0]
+                .for_container(model.output_container)
+                .bitrate_kbps,
+            192
+        );
+        assert!(!controller.track_settings[0].selected);
+        assert_eq!(controller.track_settings[0].channels, AudioChannels::Mono);
+        assert_eq!(controller.track_settings[1].bitrate_kbps, 384);
+        assert!(AudioCodec::available(model.output_container) == [AudioCodec::Opus]);
+        model.output_container = OutputContainer::Mkv;
+        controller.sync_container(&model);
+        assert_eq!(
+            AudioCodec::available(model.output_container).len(),
+            AudioCodec::ALL.len()
+        );
+        assert_eq!(controller.track_settings[1].bitrate_kbps, 384);
+    }
+
+    #[test]
+    fn webm_disables_passthrough_without_waiting_for_the_audio_tab() {
+        let mut model = crate::test_support::model();
+        model.output_container = OutputContainer::Webm;
+        model.folder_loading = true;
+        let mut controller = AudioController::default();
+        controller.sync_container(&model);
+        assert!(!controller.copies_all_audio());
+        assert!(controller.mapping_reference().is_err());
+        model.output_container = OutputContainer::Mp4;
+        controller.sync_container(&model);
+        assert!(controller.copies_all_audio());
+        assert!(controller.mapping_reference().unwrap().is_none());
+    }
+
+    #[test]
+    fn copy_all_overrides_legacy_opus_settings_and_advanced_audio_options() {
+        for container in [OutputContainer::Mkv, OutputContainer::Mp4] {
+            let mut args = [
+                "-map",
+                "0:v",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libsvtav1",
+                "-codec:a:0",
+                "libopus",
+                "-b:a:0",
+                "128k",
+                "-vbr",
+                "on",
+                "-ac:a:0",
+                "2",
+                "-af",
+                "volume=2",
+                "-an",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            super::enforce_audio_policy(&mut args, container, true);
+            assert_eq!(
+                args,
+                [
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:a:0?",
+                    "-c:v",
+                    "libsvtav1",
+                    "-map",
+                    "-0:a?",
+                    "-map",
+                    "0:a?",
+                    "-c:a",
+                    "copy"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn opus_rates_follow_output_channels_and_clamp_after_downmixing() {
+        assert_eq!(AudioCodec::Opus.bitrates_for_channels(1).last(), Some(&256));
+        assert_eq!(AudioCodec::Opus.bitrates_for_channels(2).last(), Some(&512));
+        assert_eq!(
+            AudioCodec::Opus.bitrates_for_channels(6).last(),
+            Some(&1536)
+        );
+        assert_eq!(
+            AudioCodec::Opus.bitrates_for_channels(8).last(),
+            Some(&2048)
+        );
+        let mut settings = AudioTrackSettings {
+            codec: AudioCodec::Opus,
+            bitrate_kbps: 1536,
+            ..Default::default()
+        };
+        settings.normalize_bitrate(Some(6));
+        assert_eq!(settings.bitrate_kbps, 1536);
+        settings.channels = AudioChannels::Stereo;
+        settings.normalize_bitrate(Some(6));
+        assert_eq!(settings.bitrate_kbps, 512);
+        settings.channels = AudioChannels::Mono;
+        settings.normalize_bitrate(Some(6));
+        assert_eq!(settings.bitrate_kbps, 256);
+    }
+
+    #[test]
+    fn webm_policy_overrides_audio_codecs_but_retains_mapping_and_bitrate() {
+        let mut args: Vec<String> = [
+            "-map",
+            "0:a:1",
+            "-c:a",
+            "copy",
+            "-codec:a:0",
+            "aac",
+            "-acodec",
+            "ac3",
+            "-b:a:0",
+            "384k",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let original = args.clone();
+        super::enforce_audio_policy(&mut args, OutputContainer::Mkv, false);
+        assert_eq!(args, original);
+        super::enforce_audio_policy(&mut args, OutputContainer::Webm, false);
+        assert_eq!(args, ["-map", "0:a:1", "-b:a:0", "384k", "-c:a", "libopus"]);
+        let once = args.clone();
+        super::enforce_audio_policy(&mut args, OutputContainer::Webm, false);
+        assert_eq!(args, once);
+        let mut defaults = Vec::new();
+        super::enforce_audio_policy(&mut defaults, OutputContainer::Webm, false);
+        assert_eq!(defaults, ["-c:a", "libopus", "-b:a", "192k"]);
+    }
 
     #[test]
     fn excludes_unselected_audio_tracks_from_the_ffmpeg_mapping() {
         let controller = AudioController {
+            container: OutputContainer::Mkv,
             passthrough_all_audio: false,
             scan_state: AudioScanState::Complete(AudioScanResult {
                 total_files: 1,
@@ -341,15 +667,17 @@ mod tests {
                     codec: AudioCodec::Passthrough,
                     bitrate_kbps: 0,
                     channels: AudioChannels::Original,
+                    ..Default::default()
                 },
                 AudioTrackSettings {
                     selected: true,
                     codec: AudioCodec::Eac3,
                     bitrate_kbps: 640,
                     channels: AudioChannels::Original,
+                    ..Default::default()
                 },
             ],
-            scan_receiver: None,
+            ..Default::default()
         };
 
         let arguments = controller.apply_ffmpeg_args(vec![
@@ -370,6 +698,7 @@ mod tests {
     #[test]
     fn applies_audio_downmix_channels() {
         let controller = AudioController {
+            container: OutputContainer::Mkv,
             passthrough_all_audio: false,
             scan_state: AudioScanState::Complete(AudioScanResult {
                 total_files: 1,
@@ -381,8 +710,9 @@ mod tests {
                 codec: AudioCodec::Aac,
                 bitrate_kbps: 192,
                 channels: AudioChannels::Stereo,
+                ..Default::default()
             }],
-            scan_receiver: None,
+            ..Default::default()
         };
 
         let arguments = controller.apply_ffmpeg_args(vec![
@@ -404,6 +734,7 @@ mod tests {
     #[test]
     fn maps_6_channel_audio_to_5_1_for_opus_even_when_original_is_selected() {
         let controller = AudioController {
+            container: OutputContainer::Mkv,
             passthrough_all_audio: false,
             scan_state: AudioScanState::Complete(AudioScanResult {
                 total_files: 1,
@@ -422,8 +753,9 @@ mod tests {
                 codec: AudioCodec::Opus,
                 bitrate_kbps: 128,
                 channels: AudioChannels::Original,
+                ..Default::default()
             }],
-            scan_receiver: None,
+            ..Default::default()
         };
 
         let arguments = controller.apply_ffmpeg_args(vec!["-c:a".to_owned(), "copy".to_owned()]);

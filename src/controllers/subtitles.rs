@@ -6,6 +6,7 @@ use crate::model::{AppModel, OutputContainer, SubtitleStreamInfo, VideoFile};
 use crate::scan::{ScanState, ScanWorker};
 
 pub struct SubtitlesController {
+    history: super::TrackHistory<SubtitleStreamInfo, bool>,
     pub passthrough_all_subtitles: bool,
     scan_state: SubtitleScanState,
     selected_common_tracks: Vec<bool>,
@@ -31,6 +32,7 @@ pub struct SubtitleFileScan {
 impl Default for SubtitlesController {
     fn default() -> Self {
         Self {
+            history: Default::default(),
             passthrough_all_subtitles: true,
             scan_state: SubtitleScanState::Idle,
             selected_common_tracks: Vec::new(),
@@ -69,8 +71,7 @@ impl SubtitlesController {
         if self.passthrough_all_subtitles {
             self.scan_receiver = None;
             self.scan_state = SubtitleScanState::Idle;
-            self.selected_common_tracks.clear();
-        } else {
+        } else if !model.folder_loading {
             self.start_subtitle_scan(&model.video_files);
         }
     }
@@ -78,21 +79,35 @@ impl SubtitlesController {
     pub fn refresh_for_folder(&mut self, model: &AppModel) {
         self.scan_receiver = None;
         self.scan_state = SubtitleScanState::Idle;
-        self.selected_common_tracks.clear();
-
-        if !self.passthrough_all_subtitles && !model.folder_loading {
+        if model.folder_loading {
+            self.history = Default::default();
+            self.selected_common_tracks.clear();
+        } else if !self.passthrough_all_subtitles {
             self.start_subtitle_scan(&model.video_files);
         }
     }
 
     pub fn poll_scan(&mut self) {
-        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state) {
-            self.selected_common_tracks = if let ScanState::Complete(result) = &self.scan_state {
-                vec![false; result.common_tracks.len()]
-            } else {
-                Vec::new()
-            };
+        if ScanWorker::poll(&mut self.scan_receiver, &mut self.scan_state)
+            && let ScanState::Complete(result) = &self.scan_state
+            && result
+                .uncommon_files
+                .iter()
+                .all(|file| file.error.is_none())
+        {
+            self.history.reconcile(
+                &mut self.selected_common_tracks,
+                &result.common_tracks,
+                matching_subtitle_tracks,
+            );
         }
+    }
+
+    pub fn unavailable_choices(&self) -> impl Iterator<Item = &SubtitleStreamInfo> {
+        self.history
+            .unavailable
+            .iter()
+            .filter_map(|(track, selected)| selected.then_some(track))
     }
 
     pub fn view_parts(&mut self) -> (&SubtitleScanState, &mut [bool]) {
@@ -152,7 +167,6 @@ impl SubtitlesController {
     }
 
     fn start_subtitle_scan(&mut self, video_files: &[VideoFile]) {
-        self.selected_common_tracks.clear();
         let worker = ScanWorker::start(
             video_files,
             |file, cancel| match inspect_cancellable(&file.path, cancel) {
@@ -333,7 +347,7 @@ mod tests {
                 uncommon_files: Vec::new(),
             }),
             selected_common_tracks: vec![true, true],
-            scan_receiver: None,
+            ..Default::default()
         };
 
         // For MP4: PGS bitmap track 3 should be omitted, text track 4 kept with mov_text

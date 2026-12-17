@@ -26,6 +26,9 @@ pub enum OutputContainer {
 }
 
 impl OutputContainer {
+    pub fn requires_opus_audio(self) -> bool {
+        self == Self::Webm
+    }
     pub const ALL: [Self; 3] = [Self::Mkv, Self::Mp4, Self::Webm];
 
     pub fn label(self) -> &'static str {

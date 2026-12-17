@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 #[derive(Clone, Debug)]
 pub struct MediaInspection {
     pub info: MediaInfo,
+    /// Input video ordinals, as used by FFmpeg's 0:v:N stream specifier.
+    pub attached_pictures: Vec<usize>,
     pub total_frames: Option<u64>,
     pub container_duration: Option<f64>,
     pub max_stream_duration: Option<f64>,
@@ -179,7 +181,7 @@ fn inspect_uncached(path: &Path, cancel: &CancellationToken) -> Result<MediaInsp
             "-v",
             "error",
             "-show_entries",
-            "format=duration,bit_rate,size:stream=index,codec_type,codec_name,duration,nb_frames,bit_rate,channels,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,color_transfer,color_primaries:stream_tags",
+            "format=duration,bit_rate,size:stream=index,codec_type,codec_name,duration,nb_frames,bit_rate,channels,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,color_transfer,color_primaries:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags",
             "-of",
             "json",
         ])
@@ -208,10 +210,15 @@ fn build_inspection(
     result: ProbeResult,
     cancel: &CancellationToken,
 ) -> Result<MediaInspection, String> {
-    let video_stream = result
+    let videos = result
         .streams
         .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("video"));
+        .filter(|stream| stream.codec_type.as_deref() == Some("video"));
+    let video_stream = videos.clone().find(|stream| !stream.is_attached_picture());
+    let attached_pictures = videos
+        .enumerate()
+        .filter_map(|(ordinal, stream)| stream.is_attached_picture().then_some(ordinal))
+        .collect();
     let media_duration = resolve_media_duration(&result.format, &result.streams);
     let audio_streams = result
         .streams
@@ -272,6 +279,7 @@ fn build_inspection(
             })
     });
     Ok(MediaInspection {
+        attached_pictures,
         source_video_bitrate: video_stream.and_then(stream_video_bitrate),
         total_bitrate: format_total_bitrate(&result.format, media_duration),
         bitrate_from_tags: video_stream.is_some_and(uses_stream_bitrate_metadata),
@@ -284,6 +292,7 @@ fn build_inspection(
         max_stream_duration: result
             .streams
             .iter()
+            .filter(|stream| !stream.is_attached_picture())
             .filter_map(stream_duration)
             .max_by(f64::total_cmp),
         info: MediaInfo {
@@ -428,6 +437,7 @@ fn resolve_media_duration(format: &ProbeFormat, streams: &[ProbeStream]) -> Opti
         .filter(|duration| duration.is_finite() && *duration > 0.0);
     let primary_stream_duration = streams
         .iter()
+        .filter(|stream| !stream.is_attached_picture())
         .filter(|stream| matches!(stream.codec_type.as_deref(), Some("video") | Some("audio")))
         .filter_map(stream_duration)
         .max_by(f64::total_cmp);
@@ -528,13 +538,33 @@ fn dynamic_range(stream: &ProbeStream) -> String {
     }
 }
 
+fn stream_rotation(stream: &ProbeStream) -> Option<i32> {
+    stream
+        .side_data_list
+        .iter()
+        .find_map(|entry| entry.rotation.map(|degrees| degrees.round() as i32))
+        .or_else(|| {
+            stream_tag_value(&stream.tags, &["rotate"]).and_then(|value| value.parse::<i32>().ok())
+        })
+}
+
 fn video_dimensions(stream: &ProbeStream) -> Option<VideoDimensions> {
     let width = stream.width?;
     let height = stream.height?;
-    (width > 0 && height > 0).then(|| VideoDimensions {
-        width,
-        height,
-        display_aspect_ratio: width as f64 / height as f64 * sample_aspect_ratio(stream),
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let sar = sample_aspect_ratio(stream);
+    let rotated_quarter_turn = stream_rotation(stream).is_some_and(|deg| deg.abs() % 180 == 90);
+    let (display_width, display_height, display_sar) = if rotated_quarter_turn {
+        (height, width, if sar > 0.0 { 1.0 / sar } else { 1.0 })
+    } else {
+        (width, height, sar)
+    };
+    Some(VideoDimensions {
+        width: display_width,
+        height: display_height,
+        display_aspect_ratio: display_width as f64 / display_height as f64 * display_sar,
     })
 }
 
@@ -595,7 +625,20 @@ struct ProbeFormat {
 }
 
 #[derive(Deserialize)]
+struct ProbeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeDisposition {
+    #[serde(default)]
+    attached_pic: u8,
+}
+
+#[derive(Deserialize)]
 struct ProbeStream {
+    #[serde(default)]
+    disposition: ProbeDisposition,
     nb_frames: Option<String>,
     index: Option<usize>,
     codec_type: Option<String>,
@@ -611,7 +654,15 @@ struct ProbeStream {
     color_transfer: Option<String>,
     color_primaries: Option<String>,
     #[serde(default)]
+    side_data_list: Vec<ProbeSideData>,
+    #[serde(default)]
     tags: BTreeMap<String, String>,
+}
+
+impl ProbeStream {
+    fn is_attached_picture(&self) -> bool {
+        self.disposition.attached_pic != 0
+    }
 }
 
 #[derive(Deserialize)]
@@ -709,6 +760,7 @@ mod tests {
     #[test]
     fn reads_video_bitrate_from_bps_stream_metadata() {
         let stream = ProbeStream {
+            disposition: Default::default(),
             nb_frames: None,
             index: Some(1),
             codec_type: Some("video".to_owned()),
@@ -723,6 +775,7 @@ mod tests {
             r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
+            side_data_list: Vec::new(),
             tags: BTreeMap::from([("BPS-eng".to_owned(), "10509649".to_owned())]),
         };
 
@@ -735,6 +788,7 @@ mod tests {
     #[test]
     fn calculates_video_bitrate_from_stream_bytes_and_duration() {
         let stream = ProbeStream {
+            disposition: Default::default(),
             nb_frames: None,
             index: Some(1),
             codec_type: Some("video".to_owned()),
@@ -749,6 +803,7 @@ mod tests {
             r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
+            side_data_list: Vec::new(),
             tags: BTreeMap::from([
                 ("NUMBER_OF_BYTES-eng".to_owned(), "3334759191".to_owned()),
                 ("DURATION-eng".to_owned(), "00:42:18.436000000".to_owned()),
@@ -764,6 +819,7 @@ mod tests {
     #[test]
     fn reads_dts_hd_ma_bitrate_from_matroska_bps_metadata() {
         let stream = ProbeStream {
+            disposition: Default::default(),
             nb_frames: None,
             index: Some(1),
             codec_type: Some("audio".to_owned()),
@@ -778,6 +834,7 @@ mod tests {
             r_frame_rate: None,
             color_transfer: None,
             color_primaries: None,
+            side_data_list: Vec::new(),
             tags: BTreeMap::from([
                 ("BPS".to_owned(), "1950789".to_owned()),
                 ("DURATION-eng".to_owned(), "02:00:12.214000000".to_owned()),
@@ -846,6 +903,30 @@ mod tests {
     }
 
     #[test]
+    fn swaps_video_dimensions_for_90_degree_phone_rotation() {
+        for (rotation_json, expected) in [
+            (r#"[{"rotation":-90}]"#, (1080, 1920)),
+            (r#"[{"rotation":90}]"#, (1080, 1920)),
+            (r#"[{"rotation":180}]"#, (1920, 1080)),
+            (r#"[{"rotation":0}]"#, (1920, 1080)),
+        ] {
+            let result: ProbeResult = serde_json::from_str(&format!(
+                r#"{{
+                    "streams": [{{
+                        "codec_type": "video",
+                        "width": 1920,
+                        "height": 1080,
+                        "side_data_list": {rotation_json}
+                    }}]
+                }}"#
+            ))
+            .expect("probe fixture");
+            let dims = super::video_dimensions(&result.streams[0]).expect("dimensions");
+            assert_eq!((dims.width, dims.height), expected, "{rotation_json}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires the configured NAS media fixture"]
     fn verifies_fast_nas_probe() {
         let path = std::path::Path::new(
@@ -892,11 +973,13 @@ pub fn resolve_audio_tracks(
     reference: &[AudioStreamInfo],
     actual: &[AudioStreamInfo],
 ) -> Result<Vec<usize>, String> {
-    resolve_tracks(reference, actual, |a, b| {
-        a.codec.eq_ignore_ascii_case(&b.codec)
-            && optional_text_matches(&a.language, &b.language)
-            && a.channels == b.channels
-    })
+    resolve_tracks(reference, actual, matching_audio_tracks)
+}
+
+pub fn matching_audio_tracks(a: &AudioStreamInfo, b: &AudioStreamInfo) -> bool {
+    a.codec.eq_ignore_ascii_case(&b.codec)
+        && optional_text_matches(&a.language, &b.language)
+        && a.channels == b.channels
 }
 pub fn resolve_subtitle_tracks(
     reference: &[SubtitleStreamInfo],
@@ -1029,6 +1112,25 @@ mod service_tests {
             release.send(()).unwrap();
             assert!(original.join().unwrap().is_ok());
         });
+    }
+
+    #[test]
+    fn cover_art_does_not_set_the_snip_dimensions_or_duration() {
+        let inspection = super::parse_inspection_fixture(
+            br#"{"streams":[
+            {"index":0,"codec_type":"video","codec_name":"mjpeg","width":376,"height":538,
+             "duration":"100","disposition":{"attached_pic":1}},
+            {"index":1,"codec_type":"audio","codec_name":"ac3","duration":"10"},
+            {"index":2,"codec_type":"video","codec_name":"mpeg2video","width":720,"height":480,
+             "avg_frame_rate":"30/1","duration":"10"},
+            {"index":3,"codec_type":"video","codec_name":"png","disposition":{"attached_pic":1}}
+        ]}"#,
+        );
+        assert_eq!(inspection.attached_pictures, [0, 2]);
+        let dimensions = inspection.info.video_dimensions.unwrap();
+        assert_eq!((dimensions.width, dimensions.height), (720, 480));
+        assert_eq!(inspection.info.duration_seconds, Some(10.0));
+        assert_eq!(inspection.total_frames, Some(300));
     }
 
     #[test]

@@ -25,6 +25,14 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut SubtitlesContr
     }
 
     ui.add_space(12.0);
+    if !controller.is_scanning() {
+        for track in controller.unavailable_choices() {
+            ui.label(format!(
+                "Selected subtitle unavailable in this batch: {}",
+                format_subtitle_track(track)
+            ));
+        }
+    }
     let (scan_state, settings) = controller.view_parts();
     match scan_state {
         SubtitleScanState::Idle => {}

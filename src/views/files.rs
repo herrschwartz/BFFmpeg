@@ -50,6 +50,9 @@ pub fn show(
             }
         });
 
+    if model.output_container.requires_opus_audio() {
+        ui.label("WebM output encodes audio as Opus. Adjust track settings in Audio.");
+    }
     ui.add_space(10.0);
     ui.group(|ui| {
         ui.checkbox(
@@ -83,10 +86,33 @@ pub fn show(
     ui.add_space(16.0);
     ui.horizontal(|ui| {
         ui.heading("Video files");
+        let mut selected_count = model.selected_batch_file_count();
+        let all_selected = selected_count > 0 && selected_count == model.video_files.len();
+        if ui
+            .add_enabled(
+                !model.folder_loading && !model.video_files.is_empty(),
+                egui::Button::new(if all_selected {
+                    "Deselect all"
+                } else {
+                    "Select all"
+                }),
+            )
+            .clicked()
+        {
+            for file in &mut model.video_files {
+                file.selected_for_batch = !all_selected;
+            }
+            selected_count = if all_selected {
+                0
+            } else {
+                model.video_files.len()
+            };
+            actions.batch_selection_changed = true;
+        }
         ui.label(
             RichText::new(format!(
                 "({} of {} selected)",
-                model.selected_batch_file_count(),
+                selected_count,
                 model.video_files.len()
             ))
             .weak(),

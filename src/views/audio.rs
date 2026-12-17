@@ -2,20 +2,30 @@ use crate::controllers::audio::{
     AudioChannels, AudioCodec, AudioController, AudioScanResult, AudioScanState, AudioTrackSettings,
 };
 use crate::media_values::format_bitrate;
-use crate::model::{AppModel, AudioStreamInfo};
+use crate::model::{AppModel, AudioStreamInfo, OutputContainer};
 use eframe::egui::{self, RichText};
 
 pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut AudioController) {
     ui.heading("Audio");
-    let response = ui.checkbox(
-        &mut controller.passthrough_all_audio,
-        "Passthrough all Audio",
-    );
+    controller.sync_container(model);
+    let mut copy_all = controller.copies_all_audio();
+    let response = ui
+        .add_enabled_ui(!model.output_container.requires_opus_audio(), |ui| {
+            ui.checkbox(&mut copy_all, "Copy all audio tracks (passthrough)")
+        })
+        .inner;
+    if model.output_container.requires_opus_audio() {
+        ui.label(
+            RichText::new("WebM output encodes selected audio tracks as Opus. Choose the bitrate and channels below.")
+                .weak(),
+        );
+    }
     if response.changed() {
+        controller.passthrough_all_audio = copy_all;
         controller.update_passthrough(model);
     }
 
-    if controller.passthrough_all_audio {
+    if controller.copies_all_audio() {
         ui.label(
             RichText::new("All source audio streams will be copied without re-encoding.").weak(),
         );
@@ -23,6 +33,15 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut AudioControlle
     }
 
     ui.add_space(12.0);
+    if !controller.is_scanning() {
+        for track in controller.unavailable_choices() {
+            ui.label(format!(
+                "Saved audio settings unavailable in this batch: {} {}",
+                stream_identifier(track),
+                format_track(track)
+            ));
+        }
+    }
     let (scan_state, settings) = controller.view_parts();
     match scan_state {
         AudioScanState::Idle => {}
@@ -34,7 +53,9 @@ pub fn show(ui: &mut egui::Ui, model: &AppModel, controller: &mut AudioControlle
                 "Scanning audio streams: {scanned} of {total} files…"
             ));
         }
-        AudioScanState::Complete(result) => show_scan_result(ui, settings, result),
+        AudioScanState::Complete(result) => {
+            show_scan_result(ui, settings, result, model.output_container)
+        }
     }
 }
 
@@ -42,6 +63,7 @@ fn show_scan_result(
     ui: &mut egui::Ui,
     settings: &mut [AudioTrackSettings],
     result: &AudioScanResult,
+    container: OutputContainer,
 ) {
     if result.total_files == 0 {
         ui.label("No video files are available to scan.");
@@ -62,7 +84,8 @@ fn show_scan_result(
                 });
                 ui.label(format_track(stream));
 
-                if let Some(settings) = settings.get_mut(index) {
+                if let Some(stored) = settings.get_mut(index) {
+                    let mut settings = stored.for_container(container);
                     ui.add_enabled_ui(settings.selected, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Codec:");
@@ -70,7 +93,7 @@ fn show_scan_result(
                             egui::ComboBox::from_id_salt(("audio_track_codec", index))
                                 .selected_text(settings.codec.label())
                                 .show_ui(ui, |ui| {
-                                    for candidate in AudioCodec::ALL {
+                                    for &candidate in AudioCodec::available(container) {
                                         ui.selectable_value(
                                             &mut settings.codec,
                                             candidate,
@@ -83,12 +106,19 @@ fn show_scan_result(
                                 settings.bitrate_kbps = settings.codec.default_bitrate();
                             }
 
+                            settings.normalize_bitrate(stream.channels);
                             if settings.codec.uses_bitrate() {
                                 ui.label("Bitrate:");
                                 egui::ComboBox::from_id_salt(("audio_track_bitrate", index))
                                     .selected_text(format!("{} kbps", settings.bitrate_kbps))
                                     .show_ui(ui, |ui| {
-                                        for &bitrate in settings.codec.bitrate_options() {
+                                        for &bitrate in settings.codec.bitrates_for_channels(
+                                            settings
+                                                .channels
+                                                .channel_count()
+                                                .or(stream.channels)
+                                                .unwrap_or(2),
+                                        ) {
                                             ui.selectable_value(
                                                 &mut settings.bitrate_kbps,
                                                 bitrate,
@@ -112,8 +142,10 @@ fn show_scan_result(
                                         }
                                     });
                             }
+                            settings.normalize_bitrate(stream.channels);
                         });
                     });
+                    stored.store_edits(settings, container);
                 }
             });
             ui.add_space(6.0);

@@ -1,6 +1,7 @@
 use crate::controller::AppController;
 use crate::media_values::format_media_time;
 use crate::model::Profile;
+use crate::scan::ScanState;
 use crate::views;
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -489,7 +490,31 @@ impl eframe::App for EncoderApp {
         egui::Panel::top("app_header").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("BFFmpeg");
-                ui.label(RichText::new("Batch encoding workspace").weak());
+                match &self.controller.ffmpeg_version {
+                    ScanState::Complete(Some(version)) => {
+                        let short = version
+                            .strip_suffix("-full_build-www.gyan.dev")
+                            .or_else(|| version.strip_suffix("-essentials_build-www.gyan.dev"))
+                            .unwrap_or(version);
+                        let label = RichText::new(format!("FFmpeg {short}")).weak();
+                        ui.vertical(|ui| {
+                            ui.set_width(170.0);
+                            ui.add(egui::Label::new(label).truncate())
+                                .on_hover_text(format!("FFmpeg {version}"));
+                            if let ScanState::Complete(Some(latest)) = &self.controller.ffmpeg_update {
+                                let (label, url, hint) = crate::updates::SOURCE.link(latest);
+                                ui.hyperlink_to(label, url).on_hover_text(hint);
+                            }
+                        });
+                    }
+                    ScanState::Complete(None) | ScanState::Failed(_) => {
+                        ui.colored_label(Color32::LIGHT_RED, "No FFMPEG Version Found")
+                            .on_hover_text("Check that ffmpeg -version runs from PATH, then restart BFFmpeg.");
+                    }
+                    ScanState::Idle | ScanState::Scanning { .. } => {
+                        ui.weak("Checking FFmpeg…");
+                    }
+                }
                 ui.add_space(20.0);
                 let mut browse_for_folder = false;
                 let mut select_video_file = false;

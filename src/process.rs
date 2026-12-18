@@ -51,6 +51,31 @@ pub fn command_without_window(program: &str) -> Command {
     command
 }
 
+pub fn ffmpeg_version(cancel: &CancellationToken) -> Option<String> {
+    let output = output_with_timeout(
+        command_without_window("ffmpeg").arg("-version"),
+        Duration::from_secs(5),
+        cancel,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    [output.stdout, output.stderr].iter().find_map(|bytes| {
+        parse_ffmpeg_version(&String::from_utf8_lossy(bytes)).map(str::to_owned)
+    })
+}
+
+fn parse_ffmpeg_version(banner: &str) -> Option<&str> {
+    banner.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        if words.next()? != "ffmpeg" || words.next()? != "version" {
+            return None;
+        }
+        words.next().filter(|version| version.bytes().any(|b| b.is_ascii_digit()))
+    })
+}
+
 pub fn output_with_timeout(
     command: &mut Command,
     timeout: Duration,
@@ -167,6 +192,24 @@ impl Drop for SleepInhibitor {
 mod tests {
     use super::*;
     use crate::test_support::TestDirectory;
+
+    #[test]
+    fn reads_release_and_git_versions_and_rejects_missing_versions() {
+        assert_eq!(parse_ffmpeg_version("ffmpeg version 9.1 Copyright"), Some("9.1"));
+        assert_eq!(
+            parse_ffmpeg_version("ffmpeg version 2026-08-23-git-1019f8f036-full_build-www.gyan.dev Copyright\r\n"),
+            Some("2026-08-23-git-1019f8f036-full_build-www.gyan.dev")
+        );
+        assert_eq!(parse_ffmpeg_version("ffmpeg version\nlibavcodec 63"), None);
+        assert_eq!(parse_ffmpeg_version("ffprobe version 9.1"), None);
+    }
+
+    #[test]
+    #[ignore = "requires locally installed FFmpeg"]
+    fn detects_installed_ffmpeg_version() {
+        let version = ffmpeg_version(&CancellationToken::default()).expect("FFmpeg version");
+        println!("Detected FFmpeg {version}");
+    }
 
     #[test]
     #[ignore = "child process fixture; launched by the cancellation test"]

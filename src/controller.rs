@@ -4,10 +4,15 @@ use crate::controllers::{
     video::VideoController,
 };
 use crate::model::{AppModel, Profile};
+use crate::scan::{ScanState, ScanWorker};
 use std::fs;
 use std::path::PathBuf;
 
 pub struct AppController {
+    pub ffmpeg_version: ScanState<Option<String>>,
+    version_worker: Option<ScanWorker<Option<String>>>,
+    pub ffmpeg_update: ScanState<Option<String>>,
+    update_worker: Option<ScanWorker<Option<String>>>,
     pub model: Option<AppModel>,
     pub status_message: String,
     pub files: FilesController,
@@ -27,6 +32,15 @@ impl AppController {
     }
 
     pub fn poll_background_tasks(&mut self) {
+        if ScanWorker::poll(&mut self.version_worker, &mut self.ffmpeg_version)
+            && let ScanState::Complete(Some(version)) = &self.ffmpeg_version
+        {
+            let version = version.clone();
+            let worker = ScanWorker::task(move |cancel| crate::updates::check(&version, cancel));
+            self.ffmpeg_update = worker.initial_state();
+            self.update_worker = Some(worker);
+        }
+        ScanWorker::poll(&mut self.update_worker, &mut self.ffmpeg_update);
         self.sync_container_settings();
         let mut folder_changed = false;
         if let Some(model) = &mut self.model {
@@ -48,7 +62,9 @@ impl AppController {
         self.crop.poll();
     }
     pub fn is_inspecting(&self) -> bool {
-        self.files.is_scanning()
+        self.version_worker.is_some()
+            || self.update_worker.is_some()
+            || self.files.is_scanning()
             || self.audio.is_scanning()
             || self.subtitles.is_scanning()
             || self.scale.is_scanning()
@@ -56,7 +72,12 @@ impl AppController {
     }
 
     pub fn new() -> Self {
+        let version_worker = ScanWorker::task(crate::process::ffmpeg_version);
         let mut controller = Self {
+            ffmpeg_version: version_worker.initial_state(),
+            version_worker: Some(version_worker),
+            ffmpeg_update: ScanState::Idle,
+            update_worker: None,
             model: None,
             status_message: String::new(),
             files: FilesController::default(),

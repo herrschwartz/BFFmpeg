@@ -11,6 +11,7 @@ mod process;
 mod scan;
 #[cfg(test)]
 mod test_support;
+mod updates;
 mod view;
 mod views;
 
